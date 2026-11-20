@@ -47,4 +47,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-camera-fix", action="store_true", default=False,
                    help="desliga a correcao de pose pela camera (volta a "
                         "recentragem + varredura de antes)")
+    p.add_argument("-v", "--verbose", action="store_true", default=False,
+                   help="log de cada decisao do runner e de cada comando enviado "
+                        "ao kart ([DEC ...]); tambem 'verbose on|off' no prompt")
+    p.add_argument("--fast", action="store_true", default=False,
+                   help="FAST_MODE: menos tempo parado em cada celula (sonares "
+                        "amostrados em paralelo, sem recentragem fisica, uma medida "
+                        "por giro, giro checado num envelope de poses); tambem "
+                        "'fast on|off' no prompt")
     return p

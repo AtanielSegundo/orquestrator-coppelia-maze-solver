@@ -41,6 +41,12 @@ class KartLink:
         self._oneshot = []                 # queued one-shot commands (dicts)
         self._drive_telem = {}             # full `drive` telemetry sub-dict
         self._servo_telem = {}             # channel(str) -> last-commanded angle
+        self._sonar_telem = {}             # top-level `sonar` block (front/left/right)
+        self._sensors_fresh = None         # see sensors_fresh(); None = unknown
+        self._telem_ts = None              # `ts` of the last telemetry message
+        # Called with every one-shot command as it is queued (the runner's
+        # verbose decision log); None = nothing.
+        self.on_command = None
         self.running = True
         self._t = threading.Thread(target=self._run, daemon=True)
         self._t.start()
@@ -60,6 +66,11 @@ class KartLink:
         exactly once, in order, from the background thread."""
         with self._lock:
             self._oneshot.append(dict(msg))
+        if self.on_command is not None:
+            try:
+                self.on_command(dict(msg))
+            except Exception:                  # noqa: BLE001 -- logging only
+                pass
 
     def reset_odometry(self):
         self.send_command({"type": "reset_odometry"})
@@ -123,6 +134,22 @@ class KartLink:
         doesn't publish this field yet."""
         with self._lock:
             return dict(self._servo_telem)
+
+    def sonar_telemetry(self):
+        """(ts, sonar, fresh) from the last telemetry message.
+
+        `sonar` is the top-level block {"front"|"left"|"right": {"cm",
+        "healthy"[, "guard"]}} -- empty against a server that does not publish
+        it. `cm` 300 is "no echo in range" (only meaningful while `healthy`),
+        None is "no reading". `fresh` is False when the sensors process is dead
+        or its `standstill` block is stale (the sonar values then stay frozen
+        without turning None), None when the server publishes neither. `ts` is
+        the message's broadcast time: a new value means a new sample."""
+        with self._lock:
+            return (self._telem_ts,
+                    {k: dict(v) for k, v in self._sonar_telem.items()
+                     if isinstance(v, dict)},
+                    self._sensors_fresh)
 
     def stop(self):
         self.set_drive(0.0, 0.0)
@@ -193,9 +220,38 @@ class KartLink:
         p = d.get("pose", {})
         w = d.get("wheel_speed", {})
         s = msg.get("servo")
+        sonar = msg.get("sonar")
+        fresh = _sensors_fresh(msg)
         with self._lock:
+            self._telem_ts = msg.get("ts")
+            self._sonar_telem = sonar if isinstance(sonar, dict) else {}
+            self._sensors_fresh = fresh
             self._pose = (p.get("x", 0.0), p.get("y", 0.0), p.get("theta", 0.0))
             self._wheel = (w.get("left", 0.0), w.get("right", 0.0))
             self._drive_telem = d
             if s:
                 self._servo_telem = s
+
+
+# The sensors process publishes `standstill` at ~100 Hz; older than this, it
+# (and the sonar values with it) has stopped updating.
+SENSORS_MAX_AGE_S = 0.5
+
+
+def _sensors_fresh(msg):
+    """Is the kart's sensors process (sonars, gyro, encoders) alive? None when
+    the message carries neither `standstill` nor `processes` (older server)."""
+    st = msg.get("standstill")
+    procs = msg.get("processes")
+    if st is None and procs is None:
+        return None
+    child = (((procs or {}).get("children") or {}).get("P_sensors")
+             if isinstance(procs, dict) else None)
+    if isinstance(child, dict) and not child.get("alive", False):
+        return False
+    if not isinstance(st, dict):
+        return False
+    try:
+        return float(st.get("age", 1e9)) < SENSORS_MAX_AGE_S
+    except (TypeError, ValueError):
+        return False

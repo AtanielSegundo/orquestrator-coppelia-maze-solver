@@ -67,7 +67,7 @@ replace the sonar correctors; it works with them, at a different scale (§9.2):
 | | `maze_solver/runner/arrival_log.py` | Per-arrival CSV + run summary |
 | Runner wiring | `maze_solver/runner/live_maze_runner.py` | Boundary chain Recenter → [side reference / sweep] → camera, HUD, `camfix`, tilt hold |
 | | `runner/build_parser.py`, `runner/main.py` | `--camera-calib`, `--no-camera-fix`, `camfix` command |
-| | `runner/constants.py` | New "Camera pose fix" section (§13) |
+| | `runner/camera_fix_constants.py` | The camera pose fix's constants (§13; split out of `runner/constants.py`) |
 | Tests | `maze_solver/tests/test_reanchor.py` (4), `test_camera_model.py` (15), `test_camera_fit.py` (6), `test_camera_fix.py` (19), `test_camera_closed_loop.py` (1), `camera_fixtures.py` | 45 tests |
 | Tools | `camera_calibrate.py` | Bench tool: intrinsics, check, extrinsics (§11) |
 | | `get_cam.py`, `test_get_cam.py` | Side-by-side real/sim viewer; fake kart server |
@@ -748,7 +748,7 @@ sensor offset): `test_sweep_tcc_maze` ×12, `test_range_fix` "huge residual" and
 
 ---
 
-## 13. Key constants (`runner/constants.py`, "Camera pose fix")
+## 13. Key constants (`runner/camera_fix_constants.py`)
 
 | Constant | Value | Why |
 |---|---|---|

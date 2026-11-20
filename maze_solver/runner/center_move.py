@@ -30,10 +30,10 @@ import math
 import time
 from typing import Optional, Tuple
 
-from runner.constants import (
-    CAMERA_FIX_BACKOFF_M, CAMERA_FIX_MOVE_ARRIVE_M, CAMERA_FIX_MOVE_MODE,
-    RECENTER_SETTLE_S, RECENTER_SPEED, RECENTER_START_GRACE_S,
-)
+from runner.constants import RECENTER_SETTLE_S, RECENTER_SPEED, RECENTER_START_GRACE_S
+from runner.camera_fix_constants import (CAMERA_FIX_BACKOFF_M, CAMERA_FIX_MOVE_ARRIVE_M,
+                                         CAMERA_FIX_MOVE_MODE)
+from runner.move_start import issue_stamp, still_starting
 
 import Coppelia.helpers as cop
 
@@ -67,6 +67,7 @@ class CenterMove:
         self._issued = False
         self._seen_active = False
         self._active_by = 0.0
+        self._start_cts = None
         self._settle_until = 0.0
         self.final_error_m: Optional[float] = None
         self.status = self._phase
@@ -77,12 +78,13 @@ class CenterMove:
             self._seen_active = True
         if self._seen_active:
             return False
-        return self._clock() < self._active_by
+        return still_starting(drive_tel, self._clock(), self._active_by, self._start_cts)
 
     def _issue(self) -> None:
         self._issued = True
         self._seen_active = False
         self._active_by = self._clock() + RECENTER_START_GRACE_S
+        self._start_cts = issue_stamp(self.link)
 
     def poll(self, drive_tel: dict, wx: float, wy: float) -> str:
         if self._phase == "recuando":

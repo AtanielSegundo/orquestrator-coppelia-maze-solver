@@ -73,24 +73,36 @@ from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
 import numpy as np
 
 from camera_link.contact_profile import HIT, ContactProfile
-from runner.constants import (
-    CAMERA_FIX_AMBIGUITY_MIN_DELTA, CAMERA_FIX_AMBIGUITY_SEPARATION_M,
-    CAMERA_FIX_COARSE_SIGMA_SCALE, CAMERA_FIX_COARSE_STEP_M,
-    CAMERA_FIX_COARSE_STEP_YAW_DEG, CAMERA_FIX_COLUMN_CORRELATION,
-    CAMERA_FIX_CONFIRM_M, CAMERA_FIX_CONFIRM_YAW_DEG, CAMERA_FIX_FINE_STARTS,
-    CAMERA_FIX_HUBER_K, CAMERA_FIX_LM_ITERATIONS,
-    CAMERA_FIX_MAX_LATERAL_M, CAMERA_FIX_MAX_LONG_M, CAMERA_FIX_MAX_RMS_PX,
-    CAMERA_FIX_MAX_STD_LAT_M, CAMERA_FIX_MAX_STD_LONG_M,
-    CAMERA_FIX_MAX_STD_YAW_DEG, CAMERA_FIX_MAX_YAW_DEG,
-    CAMERA_FIX_MIN_HITS_PER_VIEW, CAMERA_FIX_MIN_HITS_TOTAL,
-    CAMERA_FIX_MIN_IMPROVEMENT, CAMERA_FIX_MIN_INLIER_FRACTION,
-    CAMERA_FIX_PAN_NUISANCE_HALF_DEG, CAMERA_FIX_PAN_NUISANCE_SIGMA_DEG,
-    CAMERA_FIX_PIXEL_SIGMA_PX, CAMERA_FIX_SEARCH_HALF_M,
-    CAMERA_FIX_SEARCH_HALF_YAW_DEG, CAMERA_FIX_STEP_MODE,
-    CAMERA_FIX_TRANSLATION_PRIOR_M,
-    CAMERA_FIX_TRUNCATE_K, CAMERA_FIX_VIEW_BIAS_PX, CAMERA_FIX_YAW_PRIOR_DEG,
-    SCAN_FIT_YIELD_S,
-)
+from runner.constants import SCAN_FIT_YIELD_S
+from runner.camera_fix_constants import (CAMERA_FIX_AMBIGUITY_MIN_DELTA,
+                                         CAMERA_FIX_AMBIGUITY_SEPARATION_M,
+                                         CAMERA_FIX_COARSE_SIGMA_SCALE,
+                                         CAMERA_FIX_COARSE_STEP_M,
+                                         CAMERA_FIX_COARSE_STEP_YAW_DEG,
+                                         CAMERA_FIX_COLUMN_CORRELATION,
+                                         CAMERA_FIX_CONFIRM_M,
+                                         CAMERA_FIX_CONFIRM_YAW_DEG,
+                                         CAMERA_FIX_FINE_STARTS, CAMERA_FIX_HUBER_K,
+                                         CAMERA_FIX_LM_ITERATIONS,
+                                         CAMERA_FIX_MAX_LATERAL_M,
+                                         CAMERA_FIX_MAX_LONG_M, CAMERA_FIX_MAX_RMS_PX,
+                                         CAMERA_FIX_MAX_STD_LAT_M,
+                                         CAMERA_FIX_MAX_STD_LONG_M,
+                                         CAMERA_FIX_MAX_STD_YAW_DEG,
+                                         CAMERA_FIX_MAX_YAW_DEG,
+                                         CAMERA_FIX_MIN_HITS_PER_VIEW,
+                                         CAMERA_FIX_MIN_HITS_TOTAL,
+                                         CAMERA_FIX_MIN_IMPROVEMENT,
+                                         CAMERA_FIX_MIN_INLIER_FRACTION,
+                                         CAMERA_FIX_PAN_NUISANCE_HALF_DEG,
+                                         CAMERA_FIX_PAN_NUISANCE_SIGMA_DEG,
+                                         CAMERA_FIX_PIXEL_SIGMA_PX,
+                                         CAMERA_FIX_SEARCH_HALF_M,
+                                         CAMERA_FIX_SEARCH_HALF_YAW_DEG,
+                                         CAMERA_FIX_STEP_MODE,
+                                         CAMERA_FIX_TRANSLATION_PRIOR_M,
+                                         CAMERA_FIX_TRUNCATE_K, CAMERA_FIX_VIEW_BIAS_PX,
+                                         CAMERA_FIX_YAW_PRIOR_DEG)
 from runner.contact_model import near_walls, predict_intervals
 from runner.view_geometry import ViewGeometry
 from runner.wall_world import WallWorld
@@ -102,7 +114,7 @@ REFUSED = "recusado"
 
 @dataclass
 class FitParams:
-    """Every knob of the fit, defaulting to runner/constants.py. A dataclass so
+    """Every knob of the fit, defaulting to runner/camera_fix_constants.py. A dataclass so
     tests can loosen one thing without monkeypatching the module."""
     sigma_px: float = CAMERA_FIX_PIXEL_SIGMA_PX
     huber_k: float = CAMERA_FIX_HUBER_K

@@ -44,12 +44,16 @@ import math
 from typing import NamedTuple, Optional, Tuple
 
 from runner.camera_fit import CORRECTED, CameraFit
-from runner.constants import (CAMERA_FIX_LATERAL_MOVE_M, CAMERA_FIX_MOVE_POLICY,
-                              CAMERA_FIX_SMALL_LATERAL_M, CAMERA_FIX_SMALL_LONG_M,
-                              CAMERA_FIX_SMALL_YAW_DEG, CAMERA_FIX_STEP_GAIN_LAT,
-                              CAMERA_FIX_STEP_GAIN_LONG, CAMERA_FIX_STEP_GAIN_YAW,
-                              CAMERA_FIX_STEP_M, CAMERA_FIX_STEP_MODE,
-                              CAMERA_FIX_STEP_YAW_DEG, CAMERA_FIX_STEP_YAW_SIGN)
+from runner.camera_fix_constants import (CAMERA_FIX_LATERAL_MOVE_M,
+                                         CAMERA_FIX_MOVE_POLICY,
+                                         CAMERA_FIX_SMALL_LATERAL_M,
+                                         CAMERA_FIX_SMALL_LONG_M,
+                                         CAMERA_FIX_SMALL_YAW_DEG,
+                                         CAMERA_FIX_STEP_GAIN_LAT,
+                                         CAMERA_FIX_STEP_GAIN_LONG,
+                                         CAMERA_FIX_STEP_GAIN_YAW, CAMERA_FIX_STEP_M,
+                                         CAMERA_FIX_STEP_MODE, CAMERA_FIX_STEP_YAW_DEG,
+                                         CAMERA_FIX_STEP_YAW_SIGN)
 
 MEASURE = "medicao"
 VERIFY = "verificacao"

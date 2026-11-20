@@ -61,7 +61,8 @@ arquivo, `camera_link/camera_calib.json`, que o runner lê sozinho.
 
 #nota[O que a câmera v2 faz][Em cada pan (frente, direita, esquerda, nessa
 ordem) a cabeça olha *para cima* (topos das caixas, tilt "cima") e *para baixo*
-(base das caixas no chão, tilt "baixo"). Cada borda vista é comparada com a
+(base das caixas no chão, tilt "baixo"); na frente, antes, também *reto*
+(pan 50, tilt 32, tilt "reto"). Cada borda vista é comparada com a
 mesma borda na simulação do labirinto. Na frente, as bordas se dividem em metade
 esquerda e metade direita: as duas deslocadas para o mesmo lado indicam *yaw*,
 e as duas se afastando ou se aproximando indicam erro *longitudinal*. O yaw é
@@ -127,7 +128,7 @@ lente* (ela é de rosca, e o foco muda a focal).
 
 O modelo precisa saber onde fica a lente em relação ao *centro do kart*, que é o
 ponto que a odometria acompanha. Os padrões estão em
-`maze_solver/runner/constants.py`; o `camera_calib.json` tem prioridade sobre
+`maze_solver/runner/camera_fix_constants.py`; o `camera_calib.json` tem prioridade sobre
 eles (`lens_xyz`, `pan_arm_m`).
 
 #table(
@@ -228,13 +229,13 @@ Com o kart posicionado (leva uns 5 minutos):
 python camera_calibrate.py -i IP extrinsics --cell 3 6 --heading 180 --altura
 ```
 
-A cabeça passa pelas 6 vistas (frente, direita e esquerda, cada uma em cima e
-embaixo). A ferramenta ajusta:
+A cabeça passa pelas 7 vistas (frente reta, depois frente, direita e esquerda,
+cada uma em cima e embaixo). A ferramenta ajusta:
 
 #table(
   columns: (auto, 1fr),
   table.header([Parâmetro], [O que é]),
-  [`pitch_cima`, `pitch_baixo`], [inclinação real de cada posição de tilt],
+  [`pitch_reto`, `pitch_cima`, `pitch_baixo`], [inclinação real de cada posição de tilt],
   [`pan_direita`, `pan_esquerda`], [onde o servo de pan realmente para em cada lateral],
   [`tilt_direita`, `tilt_esquerda`], [quanto a inclinação de cada lateral difere da frente],
   [`altura`], [altura da lente (só com `--altura`)],
@@ -273,11 +274,13 @@ simulada com a calibração nova e a real com o contorno das caixas *antes*
 (vermelho) e *depois* (ciano). O ciano deve cair em cima das bordas reais:
 base das caixas nas vistas de baixo, topo nas de cima.
 
-#nota(cor: laranja)[O tilt de cima fica gravado no arquivo][O `camera_calib.json`
-guarda em `tilts` a posição do tilt de cima (`tilt_pct`, hoje 8) e a inclinação
-medida nela. Mudar `CAMERA_V2_TILT_UP_PCT` não afeta um arquivo que já tem esse
-valor: edite `tilt_pct` no arquivo, apague o `pitch_deg` desse tilt (deixe
-`null`) e rode o `extrinsics` de novo.]
+#nota(cor: laranja)[Os tilts de cima e reto ficam gravados no arquivo][O
+`camera_calib.json` guarda em `tilts` a posição do tilt de cima (`tilt_pct`,
+hoje 8) e do reto (32), com a inclinação medida em cada um. Mudar
+`CAMERA_V2_TILT_UP_PCT` ou `CAMERA_V2_TILT_STRAIGHT_PCT` não afeta um arquivo
+que já tem esse valor: edite `tilt_pct` no arquivo, apague o `pitch_deg` desse
+tilt (deixe `null`) e rode o `extrinsics` de novo. Um arquivo de antes do tilt
+reto recebe o padrão (tilt 32, inclinação 0°) até o `extrinsics` medir.]
 
 // ---------------------------------------------------------------- 6
 = Conferir (`check`)
@@ -352,14 +355,14 @@ painéis do `extrinsics`.
 O runner lê o `camera_link/camera_calib.json` sozinho (`--camera-calib` para
 outro arquivo, `--no-camera-fix` para desligar a câmera).
 
-- *Quando roda:* fica devida a cada `CAMERA_V2_EVERY_N_CELLS` células (3). Cada
+- *Quando roda:* fica devida a cada `CAMERA_V2_EVERY_N_CELLS` células (2). Cada
   célula é avaliada virada para onde o kart *chega* e, se não servir, para onde
   a *próxima perna sai* (o kart faz antes o giro que a perna faria de qualquer
   jeito). Se a célula atual for boa (seção 4), roda ali, depois da recentragem
   e da referência lateral. Senão, procura a primeira célula boa no plano até
-  `CAMERA_V2_MAX_NEXT_BEST_CELLS` (8) à frente e vai *uma célula por vez* até
-  ela, como o `NEXT_BEST_CLOSEST_AS_REFERENCE`. Sem célula boa nas 8, *mede ali
-  mesmo*, virada no rumo menos ruim. Cada decisão aparece no terminal
+  `CAMERA_V2_MAX_NEXT_BEST_CELLS` (3) à frente e corta as pernas para que uma
+  *termine exatamente nela*, sem paradas extras no caminho. Sem célula boa nas
+  3, *mede ali mesmo*, virada no rumo menos ruim. Cada decisão aparece no terminal
   (`[INFO] camera v2 ...`).
 - *Referência lateral:* se o lado para onde ela gira é o rumo da próxima perna,
   o kart fica virado para lá em vez de voltar
@@ -367,21 +370,70 @@ outro arquivo, `--no-camera-fix` para desligar a câmera).
 - *O laço:* mede; o *yaw* é corrigido girando o kart de volta ao eixo do
   labirinto (antes, a crença recebe o rumo medido, senão a próxima perna
   desfaria o giro); a *longitudinal* só move a âncora. Mede de novo, no máximo
-  2 vezes, e aceita abaixo de 1° e 1 cm.
+  2 vezes, e para de medir abaixo de 1° e 1 cm, mas ainda aplica essa última
+  leitura. A correção é agressiva de propósito: cada passo é 15% maior que a
+  leitura (`CAMERA_V2_OVERSHOOT`), e o limite por passo é o máximo que uma
+  medida enxerga, mais 15% (20,7° e 5,75 cm). Antes do ajuste fino, cada
+  medida procura o ponto de partida numa grade *conjunta* de yaw (±16°),
+  longitudinal (±6 cm) e lateral (±10 cm), só projetando as bordas, sem
+  renderizar (~0,1 s numa vista, ~0,7 s em todas). Procurar só o yaw, com a
+  lateral em 0, falhou no kart real em (3,6): ele estava 8 cm à esquerda e a
+  medida leu isso como 12–16° de yaw. Num erro grande, o primeiro giro passa
+  um pouco do ponto (15% de 15° são 2°) e a segunda medida desfaz isso. O que segura uma leitura ruim são
+  o desvio-padrão (eixo não observável não é corrigido), os grupos fora do
+  modelo e a parada `divergiu`.
+- *Checagem de segurança* (`CAMERA_SAFETY_ENABLED`): em *toda* chegada onde a
+  correção não roda, depois do sonar, uma olhada só, com a câmera onde ela já
+  fica: frente, olhando para o chão (`frente_baixo`, tilt 62;
+  `CAMERA_SAFETY_PAN` / `_TILT`; normalmente o servo nem se mexe). A vista reta
+  (tilt 32) foi testada e não serve: com caixas de 30 cm em células de 30 cm,
+  uma caixa logo depois da próxima célula enche a imagem toda, sem chão nem
+  sala, e não há o que segmentar. Compara as bordas
+  das caixas da simulação, na pose que o kart acha que tem, com as da imagem:
+  o *encaixe* (desvio médio em px e quantas bordas casaram) e o yaw /
+  longitudinal / lateral que explicam o desvio. Se o yaw passa de 1,5° ou a
+  longitudinal de 1,5 cm (`CAMERA_SAFETY_YAW_DEG` / `_LONG_M`), roda a correção
+  completa *ali mesmo*, devida ou não (`[WARN] checagem da camera: FORA da
+  margem ...`). Se der `inconclusivo` e não houve correção da câmera
+  (`aceito` ou `corrigido`) nas últimas 2 células, ou nenhuma ainda, a correção
+  é *forçada* (`CAMERA_SAFETY_FORCE_AFTER_CELLS`; 0 desliga). A lateral acima
+  de 3 cm (`CAMERA_SAFETY_LAT_M`) também
+  dispara: no kart real em (3,6) ele estava 8 cm à esquerda com o rumo certo.
+  A correção põe a lateral na crença (`CAMERA_V2_APPLY_LAT`) e gira o kart
+  para um ponto da linha central 45 cm à frente
+  (`CAMERA_V2_STEER_LOOKAHEAD_M`): 8 cm fora dá ~10° para o centro. A crença
+  sabe desse rumo, então o goto da próxima perna (gira, anda, gira, até o
+  centro corrigido) não o desfaz. Imagem que não
+  segmenta ou sem caixas no alcance: `inconclusivo` (só força a correção pela regra acima). Custa ~2–4 s
+  por chegada.
 - *Início:* logo depois do `ok`, se a célula inicial for boa.
 - *`camfix`* (no prompt do runner): uma medida sem aplicar nada.
 - *Registro:* um CSV por corrida em `maze_solver/logs/`.
 
 #table(
   columns: (auto, auto, 1fr),
-  table.header([Constante (`constants.py`)], [Valor], [Para quê]),
+  table.header([Constante (`camera_fix_constants.py`)], [Valor], [Para quê]),
   [`CAMERA_V2_ENABLED`], [`True`], [`False` volta para a câmera v1 (só contatos com o chão)],
-  [`CAMERA_V2_EVERY_N_CELLS`], [3], [intervalo entre medidas],
+  [`CAMERA_V2_EVERY_N_CELLS`], [2], [intervalo entre medidas],
+  [`CAMERA_V2_MAX_NEXT_BEST_CELLS`], [3], [até onde procura uma célula boa],
   [`CAMERA_V2_MAX_ITERATIONS`], [2], [medidas por célula],
-  [`CAMERA_V2_ACCEPT_YAW_DEG` / `_LONG_M`], [1,0° / 1 cm], [aceita e para],
-  [`CAMERA_V2_MAX_YAW_STEP_DEG` / `_LONG_STEP_M`], [3° / 1 cm], [maior passo por medida],
+  [`CAMERA_V2_ACCEPT_YAW_DEG` / `_LONG_M`], [1,0° / 1 cm], [para de medir (a leitura ainda é aplicada)],
+  [`CAMERA_V2_APPLY_WHEN_ACCEPTED`], [`True`], [`False`: leitura aceita não é aplicada],
+  [`CAMERA_V2_OVERSHOOT`], [1,15], [passo = leitura × isso (ganho de yaw e longitudinal)],
+  [`CAMERA_V2_COARSE_YAW_DEG` / `_STEP_DEG`], [16° / 2°], [maior yaw que uma medida enxerga],
+  [`CAMERA_V2_COARSE_LONG_M` / `_LAT_M`], [6 / 10 cm, passo 2 cm], [grade conjunta de partida (longitudinal / lateral)],
+  [`CAMERA_SAFETY_MAX_FIT_PX` / `_MIN_MATCHED`], [6 px / 70%], [encaixe ruim dispara a correção quando a vista sozinha não decide],
+  [`CAMERA_V2_MAX_YAW_STEP_DEG` / `_LONG_STEP_M`], [20,7° / 5,75 cm], [maior passo por medida],
   [`CAMERA_V2_MIN_TURN_DEG`], [0,8°], [giro menor que isso não é feito (só a crença muda)],
   [`CAMERA_V2_YAW_SIGN`], [`1.0`], [sinal do passo de yaw; troque se aparecer `divergiu`],
+  [`CAMERA_SAFETY_ENABLED`], [`True`], [checagem de segurança em toda chegada],
+  [`CAMERA_SAFETY_PAN` / `_TILT`], [`frente` / `baixo`], [de onde a checagem olha (e onde a cabeça espera)],
+  [`CAMERA_V2_TILT_STRAIGHT_PCT`], [32], [tilt reto: 1ª vista da correção (`CAMERA_V2_STRAIGHT_PANS = ()` tira)],
+  [`CAMERA_SAFETY_YAW_DEG` / `_LONG_M` / `_LAT_M`], [1,5° / 1,5 cm / 3 cm], [margem que dispara a correção],
+  [`CAMERA_SAFETY_FORCE_AFTER_CELLS`], [2], [inconclusivo sem correção há tantas células força a correção],
+  [`CAMERA_V2_APPLY_LAT`], [`True`], [a correção também corrige a lateral (crença + giro para o centro)],
+  [`CAMERA_V2_STEER_LOOKAHEAD_M`], [0,45 m], [ponto da linha central para onde o kart é apontado],
+  [`CAMERA_SAFETY_FRAMES`], [2], [frames da checagem],
 )
 
 // ---------------------------------------------------------------- 9

@@ -61,7 +61,7 @@ class TestTiltModel(unittest.TestCase):
 
     def test_views_are_pans_times_tilts_in_visiting_order(self):
         names = [v.name for v in v2_views(calib_v2())]
-        self.assertEqual(names, ["frente_cima", "frente_baixo", "direita_cima",
+        self.assertEqual(names, ["frente_reto", "frente_cima", "frente_baixo", "direita_cima",
                                  "direita_baixo", "esquerda_cima", "esquerda_baixo"])
 
     def test_held_tilt_is_the_v1_view(self):
@@ -237,10 +237,10 @@ class TestMeasureStepLoop(unittest.TestCase):
         mirror.initial = believed
         ref = (0.0, 0.0, 0.0)
 
-        def on_step(rel, capture_pose, a, psi):
+        def on_step(rel, capture_pose, a, psi, b=0.0):
             x0, y0, th0 = mirror.world_pose_of(rel)
             c, s = math.cos(capture_pose[2]), math.sin(capture_pose[2])
-            mirror.reanchor(rel, (x0 + c * a, y0 + s * a, th0 + psi))
+            mirror.reanchor(rel, (x0 + c * a - s * b, y0 + s * a + c * b, th0 + psi))
 
         fix = CameraFixV2(calib, head, Stream(calib, kart, head, clock), kart, WORLD,
                           ref, on_step=on_step, clock=clock)
@@ -268,6 +268,49 @@ class TestMeasureStepLoop(unittest.TestCase):
 
 
 # -- scheduling inside the runner ---------------------------------------------
+class TestSafetyCheck(unittest.TestCase):
+    """One look forward: a yaw or longitudinal error past the margin is
+    "fora"; a lateral one (not the fix's axis) is not."""
+
+    def check(self, along, left, yaw_deg):
+        from runner.camera_safety import CameraSafetyCheck
+        calib = calib_v2()
+        believed = offset_pose(CELL_OK, HEADING_OK, 0.0, 0.0, 0.0)
+        kart = SimKart(offset_pose(CELL_OK, HEADING_OK, along, left, yaw_deg))
+        clock = Clock()
+        head = Head(calib)
+        chk = CameraSafetyCheck(calib, head, Stream(calib, kart, head, clock), kart,
+                                WORLD, (0.0, 0.0, 0.0), clock=clock)
+        deadline = time.monotonic() + 60.0
+        while (chk.poll({"goal_active": False}, (0.0, 0.0, 0.0), *believed) == "pending"
+               and time.monotonic() < deadline):
+            clock.t += 0.05
+            if chk._phase == "processing":
+                time.sleep(0.01)
+        self.assertIsNotNone(chk.result, "nao terminou")
+        return chk.result
+
+    def test_good_fit_is_ok(self):
+        from runner.camera_safety import OK
+        self.assertEqual(self.check(0.0, 0.0, 0.0).outcome, OK)
+
+    def test_yaw_past_the_margin_is_out(self):
+        from runner.camera_safety import OUT
+        res = self.check(0.0, 0.0, 3.0)
+        self.assertEqual(res.outcome, OUT, res.summary())
+        self.assertIn("yaw", res.reason)
+
+    def test_longitudinal_past_the_margin_is_out(self):
+        from runner.camera_safety import OUT
+        res = self.check(0.025, 0.0, 0.0)
+        self.assertEqual(res.outcome, OUT, res.summary())
+        self.assertIn("long", res.reason)
+
+    def test_lateral_alone_does_not_trigger(self):
+        from runner.camera_safety import OUT
+        self.assertNotEqual(self.check(0.0, 0.02, 0.0).outcome, OUT)
+
+
 class Pocket:
     """Row 2 runs east; (2, 3) faces a pocket: walls (1, 4), (3, 4), (2, 5)."""
     rows, cols = 5, 8
@@ -319,7 +362,8 @@ class TestRunnerSchedule(unittest.TestCase):
         r = self.runner()
         self.assertFalse(r._start_camera_v2(MEASURE, *self.pose((2, 1))))
         self.assertEqual(r._camera_next[:2], (3, (2, 3)))
-        # On the way (index 2): still one cell at a time, nothing started.
+        # Stopped short of it (index 2, e.g. a side reference cut the leg):
+        # still postponed, nothing started.
         r.plan_index = 2
         self.assertFalse(r._start_camera_v2(MEASURE, *self.pose((2, 2))))
         self.assertEqual(r._camera_next[:2], (3, (2, 3)))

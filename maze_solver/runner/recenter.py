@@ -74,6 +74,7 @@ from runner.constants import (
 from runner.range_fix import (
     heading_alignment_error_deg, is_trusted_reading, predict_range,
 )
+from runner.move_start import issue_stamp, still_starting
 
 
 class Recenter:
@@ -102,6 +103,7 @@ class Recenter:
         self._phase = "measure"      # measure -> moving -> settle -> measure
         self._seen_active = False
         self._active_by = 0.0
+        self._start_cts = None
         self._settle_until = 0.0
         self._commanded_m = 0.0
         self._refuse = self._freeze_target(wx, wy, wth)
@@ -213,6 +215,7 @@ class Recenter:
         self._phase = "moving"
         self._seen_active = False
         self._active_by = time.monotonic() + RECENTER_START_GRACE_S
+        self._start_cts = issue_stamp(self.link)
         self.status = (f"{'avancando' if step > 0 else 'recuando'} "
                        f"{abs(step) * 100:.1f} cm "
                        f"(tentativa {self.attempts}/{RECENTER_MAX_ATTEMPTS})")
@@ -226,7 +229,7 @@ class Recenter:
         if drive_tel.get("goal_active"):
             self._seen_active = True
             return "pending"
-        if not self._seen_active and time.monotonic() < self._active_by:
+        if not self._seen_active and still_starting(drive_tel, time.monotonic(), self._active_by, self._start_cts):
             return "pending"
 
         # Let the chassis stop rocking before re-measuring: an ultrasonic

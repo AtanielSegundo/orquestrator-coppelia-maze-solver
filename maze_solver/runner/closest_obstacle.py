@@ -70,6 +70,11 @@ stacking up in the same direction. When only one side qualifies it is used
 even if it repeats the last one: a correction beats none. `force_side`
 overrides the alternation (the side a postponed correction was planned for).
 
+Before each turn the body's sweep is checked against the walls from the
+believed pose (turn_clearance.py, KART_TURN_CLEARANCE); if it would touch
+one, the kart drives forward or back the clearing distance (+10 %) first.
+Odometry tracks that move, so the anchor correction is unaffected.
+
 `poll()` returns "pending" or "done"; `succeeded` says whether a usable
 reading was actually taken (what the caller restarts its interval on), and
 `anchor_shift` holds the (dx, dy) for the caller to apply, or None.
@@ -95,7 +100,10 @@ from runner.constants import (
     SWEEP_MAX_LOOKS_PER_ANGLE, SWEEP_SAMPLES_PER_ANGLE, SWEEP_SETTLE_S,
     SWEEP_START_GRACE_S,
 )
+from runner.constants import KART_TURN_CLEARANCE, KART_TURN_MAX_CLEAR_MOVES
 from runner.range_fix import is_trusted_reading, predict_range
+from runner.turn_clearance import clearing_move, turn_hits
+from runner.move_start import issue_stamp, still_starting
 
 HALF_PI = math.pi / 2.0
 # Widest single turn command. Going from one side to the other is 180 deg;
@@ -299,10 +307,13 @@ class ClosestObstacleFix:
         self._more_turn = False
         self._seen_active = False
         self._active_by = 0.0
+        self._start_cts = None
         self._settle_until = 0.0
         self._after_settle = "sample"
         self._readings: List[float] = []
         self._looks = 0
+        self._clear_moves = 0
+        self._after_clear = "turn_out"
 
     # -- the side being worked on ------------------------------------------
     @property
@@ -320,12 +331,13 @@ class ClosestObstacleFix:
             self._seen_active = True
         if self._seen_active:
             return False
-        return self._clock() < self._active_by
+        return still_starting(drive_tel, self._clock(), self._active_by, self._start_cts)
 
     def _armed(self) -> None:
         self._issued = True
         self._seen_active = False
         self._active_by = self._clock() + SWEEP_START_GRACE_S
+        self._start_cts = issue_stamp(self.link)
 
     def _move_finished(self, drive_tel) -> bool:
         if self._wait_for_start(drive_tel) or drive_tel.get("goal_active"):
@@ -363,8 +375,12 @@ class ClosestObstacleFix:
         if self.refused is not None:
             return "done"
         if self._phase == "turn_out":
-            return self._do_turn(drive_tel, wth, self.axis + self.turn * HALF_PI,
+            return self._do_turn(drive_tel, wx, wy, wth, self.axis + self.turn * HALF_PI,
                                  then="sample")
+        if self._phase == "clear_move":
+            if self._move_finished(drive_tel):
+                self._settle_then(self._after_clear)
+            return "pending"
         if self._phase == "settle":
             if self._clock() < self._settle_until:
                 return "pending"
@@ -382,10 +398,10 @@ class ClosestObstacleFix:
                 self._settle_then("resample")
             return "pending"
         if self._phase == "turn_back":
-            return self._do_turn(drive_tel, wth, self.axis, then="done")
+            return self._do_turn(drive_tel, wx, wy, wth, self.axis, then="done")
         return "done"
 
-    def _do_turn(self, drive_tel, wth, target, then) -> str:
+    def _do_turn(self, drive_tel, wx, wy, wth, target, then) -> str:
         if not self._issued:
             delta = math.degrees(_wrap(target - wth))
             # Side to side is 180 deg: issued as two bounded steps, the second
@@ -393,6 +409,9 @@ class ClosestObstacleFix:
             self._more_turn = abs(delta) > MAX_TURN_STEP_DEG + 1.0
             if self._more_turn:
                 delta = math.copysign(MAX_TURN_STEP_DEG, delta)
+            if KART_TURN_CLEARANCE and self._clear_first(wx, wy, wth, delta):
+                return "pending"
+            self._clear_moves = 0
             self.link.turn(delta, self.turn_speed)
             self._armed()
             self.status = ("voltando ao rumo da perna" if then == "done" else
@@ -403,6 +422,31 @@ class ClosestObstacleFix:
                 self._settle_then(then)
             # else: _issued is False again, so the next frame issues the rest
         return "pending"
+
+    def _clear_first(self, wx, wy, wth, delta) -> bool:
+        """A clearing move first, when turning `delta` deg from the believed
+        pose would put the body into a wall. True when one was issued."""
+        bx, by = wx + self._shift[0], wy + self._shift[1]
+        hit = turn_hits(self.view, self.origin, self.cell_length, bx, by, wth,
+                        math.radians(delta))
+        if hit is None or self._clear_moves >= KART_TURN_MAX_CLEAR_MOVES:
+            return False
+        move = clearing_move(self.view, self.origin, self.cell_length, bx, by, wth,
+                             math.radians(delta))
+        if move is None:
+            self._parts.append(f"giro {delta:+.0f} deg encosta em {hit}, nenhum "
+                               f"avanco/recuo livra -- girando assim mesmo")
+            return False
+        self.link.drive_distance(move, RECENTER_SPEED)
+        self._armed()
+        self._clear_moves += 1
+        self._after_clear = self._phase
+        self._phase = "clear_move"
+        verb = "avancando" if move > 0 else "recuando"
+        self._parts.append(f"giro {delta:+.0f} deg encostaria em {hit}: {verb} "
+                           f"{abs(move) * 100:.1f} cm antes")
+        self.status = f"{verb} {abs(move) * 100:.1f} cm para girar sem encostar em {hit}"
+        return True
 
     def _do_sample(self, drive_tel, wx, wy, wth) -> str:
         """Average a few readings (same bounded scheme as the sweep), then

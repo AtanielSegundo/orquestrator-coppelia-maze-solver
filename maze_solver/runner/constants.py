@@ -28,6 +28,10 @@ COMANDOS DO PROMPT
   camfix              mede a pose com a camera ali mesmo, sem aplicar nada
                       (bancada; imagens de debug em maze_solver/logs/camera)
   status              imprime o estado atual
+  verbose [on|off]    liga/desliga o log de cada decisao ([DEC ...]);
+                      sem argumento, alterna
+  fast [on|off]       liga/desliga o FAST_MODE (menos tempo parado na
+                      celula); sem argumento, alterna
   help | quit
 """
 
@@ -42,14 +46,29 @@ CONTROLES DA JANELA
 """
 
 COMMANDS = {
-    "ok":     (0, 0),
-    "start":  (2, 2),
-    "goal":   (2, 2),
-    "resume": (0, 0),
-    "camfix": (0, 0),
-    "status": (0, 0),
-    "quit":   (0, 0),
+    "ok":      (0, 0),
+    "start":   (2, 2),
+    "goal":    (2, 2),
+    "resume":  (0, 0),
+    "camfix":  (0, 0),
+    "status":  (0, 0),
+    "verbose": (0, 1),
+    "fast":    (0, 1),
+    "quit":    (0, 0),
 }
+
+# Verbose decision log (runner/decision_log.py): every decision the runner
+# makes, and every command sent to the kart, one "[DEC ...]" line each.
+# Also `-v/--verbose` on the command line and `verbose on|off` at the prompt.
+VERBOSE = False
+
+# Move start detection (runner/move_start.py): past a session's real-time
+# grace, a goal_active that never went True only means "not moving" once the
+# telemetry's control_ts is this much newer than when the command was sent
+# (the command has certainly been processed by then), waiting at most
+# MOVE_START_MAX_EXTRA_S past the grace.
+MOVE_START_CONTROL_ADVANCE_S = 0.8
+MOVE_START_MAX_EXTRA_S = 2.0
 
 # ---------------------------------------------------------------------------
 # Front distance sensor -> live maze
@@ -395,7 +414,7 @@ SWEEP_EVERY_N_LEGS = 1
 # Starts equal to SWEEP_EVERY_N_LEGS so a full straight run ends where a
 # sweep is due, but it is its own knob: tying it to the sweep interval would
 # make tuning one silently change the other.
-LEG_MAX_CELLS = 2
+LEG_MAX_CELLS = 1
 
 # ---------------------------------------------------------------------------
 # Closest obstacle as lateral reference (runner/closest_obstacle.py)
@@ -465,6 +484,292 @@ CLOSEST_OBSTACLE_KEEPS_NEXT_HEADING = True
 # correction runs here, as without this flag. A replan drops the plan for it.
 NEXT_BEST_CLOSEST_AS_REFERENCE = True
 MAX_NEXT_BEST_CELLS = 8
+
+# ---------------------------------------------------------------------------
+# Kart body. 22.5 cm long by 15.6 cm wide, the odometry centre taken as the
+# middle of that box. In a 0.30 m corridor a centred kart has
+# 15 - 7.8 = 7.2 cm on each side: a lateral error past that is the body
+# inside a wall, not something a sonar reading can mean.
+# ---------------------------------------------------------------------------
+KART_LENGTH_M = 0.225
+KART_WIDTH_M  = 0.156
+# How far the box's centre sits AHEAD of the point the kart turns about (the
+# tracked/odometry centre). 0 = turns about the middle of the box; measure it
+# if the wheels are not centred along the body.
+KART_BOX_FORWARD_M = 0.0
+
+# ---------------------------------------------------------------------------
+# Turn clearance (runner/turn_clearance.py)
+#
+# FEATURE FLAG. Before an in-place turn at a boundary (the sonar session's
+# turns into the next leg, and the turning lateral reference's), the body's
+# rectangle is swept from the believed pose through the turn against the
+# walls around it (file walls, discovered obstacles, the map edge with
+# SONAR_BORDER_IS_WALL). If it would touch one, the kart first drives forward
+# or back along its heading -- the shortest distance that clears both the
+# move and the turn, plus KART_TURN_CLEAR_EXTRA of it -- the sonars measure
+# again, the turn is re-checked, and only then made. An offset ACROSS the
+# heading cannot be driven out that way: the turn is made anyway, with a
+# warning in the session summary.
+# ---------------------------------------------------------------------------
+KART_TURN_CLEARANCE = True
+# Inflates the box all round in the check (the sonar and the belief are not
+# exact).
+KART_TURN_MARGIN_M = 0.008
+# The extra fraction of the clearing distance (10 %).
+KART_TURN_CLEAR_EXTRA = 0.10
+# Search resolution and the longest clearing move (under half a cell, so the
+# kart stays in its cell).
+KART_TURN_CLEAR_STEP_M = 0.005
+KART_TURN_MAX_CLEAR_MOVE_M = 0.12
+# Clearing moves per turn step at most (each followed by a measurement).
+KART_TURN_MAX_CLEAR_MOVES = 2
+
+# ---------------------------------------------------------------------------
+# TURNING_IS_UNSAFE (runner/turn_clearance.py: turning_unsafe; runner/leg.py:
+# straight=True)
+#
+# FEATURE FLAG. A side sonar reading at or under TURNING_IS_UNSAFE_SIDE_CM
+# (RAW reading, the number the log prints; a centred kart reads ~10 cm) means
+# the kart is pressed against that wall: the leg's goto would turn in place
+# toward the diagonal to the next centre (swinging a corner into the wall)
+# and turn again at the end. In this mode the leg is ONE cell, driven
+# STRAIGHT along the kart's heading (one drive_distance, no in-place turn),
+# judged along the leg only. At the next cell the arrival sonars read again:
+# every side over the limit -> back to goto; still close (or no fresh
+# reading to prove otherwise) -> straight again.
+# Turns the PATH needs (a corner) are still made, by the pre-leg session with
+# its clearing moves; the check is made after them, facing the leg.
+# ---------------------------------------------------------------------------
+TURNING_IS_UNSAFE_FEATURE = True
+TURNING_IS_UNSAFE_SIDE_CM = 4.0
+# Straight only when the kart faces the leg within this (driving 1 cell this
+# far off the axis drifts ~5 cm sideways); further off -> goto, with a warning.
+TURNING_IS_UNSAFE_MAX_OFF_AXIS_DEG = 10.0
+
+# ---------------------------------------------------------------------------
+# FAST_MODE (runner/fast_mode.py, runner/sonar_service.py, runner/clearance_nb.py)
+#
+# FEATURE FLAG (also --fast on the command line, `fast on|off` at the prompt).
+# Less time stopped at each cell, some precision given up for it:
+#   * the sonars are sampled by a background service (SonarService) at every
+#     telemetry frame (15 Hz), each frame tagged moving/still from the odometry;
+#     a measurement uses the frames taken after the kart has been still for
+#     FAST_SETTLE_S -- already buffered when the session asks, usually -- and
+#     the median of FAST_SAMPLES of them (instead of SIDE_SONAR_SETTLE_S +
+#     SIDE_SONAR_SAMPLES fresh frames);
+#   * no physical Recenter at arrival (FAST_SKIP_RECENTER): the front sonar
+#     corrects the belief and the next leg's absolute goto closes the gap;
+#   * a cell where the next leg turns measures ONCE, after the turn
+#     (FAST_MEASURE_AFTER_TURN_ONLY): that measurement sees both axes of the
+#     leg about to be driven. No measurement between the steps of a turn, nor
+#     after a clearing move.
+#   * margin kept by extrapolating the turn: measuring less leaves the belief
+#     less certain, so the clearance check sweeps the body over an ENVELOPE of
+#     poses around the belief (+-LAT across, +-LONG along, +-DEG heading), and
+#     the clearing move is the one that clears the whole envelope (Numba).
+# MULTI_SENSOR_LINE_FIT_HEADING_CORRECTION is not affected.
+# ---------------------------------------------------------------------------
+FAST_MODE = False
+FAST_SETTLE_S = 0.10
+FAST_SAMPLES = 3
+# No still window by then (odometry noise, a creeping kart): the standard
+# settle + sampling is used for that measurement.
+FAST_STILL_TIMEOUT_S = 0.8
+FAST_SAMPLE_TIMEOUT_S = 0.8
+# A frame is "still" when, against the previous one, the odometry moved less
+# than this and no move is active.
+FAST_STILL_POS_M             = 0.0015
+FAST_STILL_ROT_DEG           = 0.3
+FAST_SKIP_RECENTER           = True
+FAST_MEASURE_AFTER_TURN_ONLY = True
+FAST_TURN_ENVELOPE_LAT_M     = 0.015
+FAST_TURN_ENVELOPE_LONG_M    = 0.020
+FAST_TURN_ENVELOPE_DEG       = 3.0
+# A turn step that ends this far from what was commanded hit something (or
+# slipped): it is ALWAYS measured after, even between planned steps.
+FAST_TURN_SHORT_DEG = 10.0
+# A cell where the envelope says the next leg's turn would touch a wall is
+# "tight": FAST measures there before turning, like the standard mode.
+FAST_MEASURE_BEFORE_TIGHT_TURN = True
+
+# ---------------------------------------------------------------------------
+# Sonar pose fix: front + side sonars (runner/side_sonar.py)
+#
+# FEATURE FLAG. The kart has three HC-SR04: front (0 deg), left (+90 deg,
+# telemetry `sonar.left`) and right (-90 deg, `sonar.right`). EVERY
+# measurement reads all three with the kart still and compares each with the
+# map, raytraced from the BELIEVED centre through its beam:
+#   lateral       the sides -- with walls on both, the HALF-DIFFERENCE of the
+#                 two residuals (the bias both share cancels); else the one
+#                 side that counts (the one that measures MORE when falling
+#                 back: the sonar degrades close to a wall);
+#   longitudinal  the front.
+# Both move the belief (anchor shift); nothing is driven.
+#
+# When:
+#   * at every cell arrival, after Recenter, no turn;
+#   * before every leg: the leg's turn is made THERE, in steps of at most
+#     SONAR_MAX_TURN_STEP_DEG, with a measurement after each step -- a
+#     +-90 deg corner reads the axis just driven with the side sonars; when
+#     the leg needs no turn, a measurement only if the kart moved or turned
+#     since the last one (turning fallback, camera).
+#
+# The turning corrections (closest obstacle reference / sweep above) become a
+# FALLBACK: they only run at a cell where the side sonars could not correct
+# the lateral axis (SIDE_SONAR_FALLBACK), and a NEXT_BEST cell postponed
+# earlier is dropped as soon as the side sonars correct it on the way there.
+# ---------------------------------------------------------------------------
+SIDE_SONAR_ENABLED = True
+
+# Sensor face distance from the kart centre, along each beam.
+SIDE_SONAR_OFFSET_M = 0.065
+# RAW reading (sensor face to wall) with the kart centred in a corridor, both
+# sides: measured on the real kart (2026-11-11). The geometry alone says
+# cell/2 - SIDE_SONAR_OFFSET_M = 8.5 cm at 0.30 m cells; the difference is a
+# constant bias of the sensor/mounting, added to every predicted range.
+SIDE_SONAR_CENTERED_RAW_CM = 10.0
+# Readings trusted: below MIN the sonar is unreliable (too close), above
+# MAX_TRUSTED the cone (+-15 deg) can catch other walls than the one aimed at.
+# 300 (no echo) is "clear", never a reading.
+SIDE_SONAR_MIN_CM = 3.0
+SIDE_SONAR_MAX_TRUSTED_CM = 50.0
+SIDE_SONAR_NO_ECHO_CM = 300.0
+# Larger residuals are a wrong wall (a discovered obstacle, a box the map does
+# not have, the cone catching a corner): just past the body-in-wall limit
+# (KART_WIDTH_M above), plus the sonar's noise.
+SIDE_SONAR_MAX_ERROR_M = 0.08
+# A side used ALONE (no consistent pair) must see the wall on the cell right
+# next to the kart's: a wall further off is read through a wider cone and
+# near the trust limit, where the reading can be another wall (2026-11-13,
+# (3,6): E 47 cm vs 40.9 predicted, two cells off, moved the belief 6.1 cm
+# and the kart scraped the next leg). Such a side still counts as half of a
+# consistent pair.
+SIDE_SONAR_SINGLE_ADJACENT_ONLY = True
+# Smaller residuals are left alone (noise is about +-0.3 cm on a hard face).
+SIDE_SONAR_MIN_CORRECTION_M = 0.01
+# Both sides usable: the lateral offset is the half-difference of the two
+# residuals, which cancels what they share (the 2026-11-11 run summed ~2 cm
+# short of the map on every pair: ~-1 cm common per side). A common part over
+# this means the pair disagrees about the corridor itself -- one side is
+# seeing something else -- and the far side alone is used instead.
+SIDE_SONAR_PAIR_MAX_COMMON_M = 0.04
+# ...and such a consistent pair may correct a belief error up to this, past
+# SIDE_SONAR_MAX_ERROR_M (which still bounds a side used ALONE). The two sides
+# agreeing on the corridor is the evidence a lone side lacks: on 2026-11-12 a
+# camera correction put the belief 9.5 cm off (E +9.5 / D -9.4 cm, common
+# 0.05) and every sonar reading was then refused as "parede errada?" for
+# three cells.
+SIDE_SONAR_PAIR_MAX_ERROR_M = 0.15
+# Fraction of the residual applied to the belief.
+SIDE_SONAR_GAIN = 1.0
+# The kart must face a grid axis within this for the beams to be the
+# orthogonal ones.
+SIDE_SONAR_ALIGN_TOLERANCE_DEG = 12.0
+# Kart settle before reading, then this many fresh telemetry samples (median),
+# at most SIDE_SONAR_SAMPLE_TIMEOUT_S.
+SIDE_SONAR_SETTLE_S = 0.30
+SIDE_SONAR_SAMPLES = 6
+SIDE_SONAR_SAMPLE_TIMEOUT_S = 1.5
+# Make the next leg's turn at the boundary, measuring after each step, so
+# every turn is followed by a measurement (False: the leg's goto turns, and
+# the pre-leg measurement only runs when the kart moved since the last one).
+SIDE_SONAR_TURN_MEASURE = True
+# Turns smaller than this are left to the leg's goto (its gyro-closed turn1).
+SONAR_PRELEG_MIN_TURN_DEG = 20.0
+# Widest turn step; a 180 deg turn is two, with a measurement in between.
+SONAR_MAX_TURN_STEP_DEG = 90.0
+# The arena is walled along the map's edge (2026-11-12 runs on
+# home_test_2.maze: ~9-12 cm side readings on the edge columns, where the map
+# "had no wall"): the edge is a wall for the sonar raytrace.
+SONAR_BORDER_IS_WALL = True
+# Front sonar: SENSOR_FORWARD_OFFSET_M from the centre, trusted between
+# SENSOR_MIN_RANGE_CM and RANGE_FIX_MAX_TRUSTED_M (like the range fix);
+# residuals past this are a wrong wall.
+SONAR_FRONT_MAX_ERROR_M = 0.10
+# Fallback to the turning reference (CLOSEST_OBSTACLE_AS_REFERENCE / sweep):
+# only at a cell where the side sonars could not correct the pose, and only
+# once SWEEP_EVERY_N_LEGS cells went by without any lateral correction.
+# False: the turning reference never runs while the side sonars are on.
+SIDE_SONAR_FALLBACK = True
+
+# ---------------------------------------------------------------------------
+# Reverse instead of a 180 deg turn (runner/leg.py)
+#
+# A leg that leaves the cell straight BACK (180 deg from the kart's heading)
+# is driven in reverse (drive_distance < 0) instead of turned around -- but
+# only when the leg AFTER it starts with a +-90 deg turn 
+# reverse one is always driven forward. No rear sensor: the cells reversed
+# into are the plan's, already known to be free.
+# ---------------------------------------------------------------------------
+REVERSE_INSTEAD_OF_180 = False
+
+# ---------------------------------------------------------------------------
+# Heading (and lateral) from fitted sonar lines (runner/line_fit.py)
+#
+# FEATURE FLAG. One measurement of the sonars at one spot cannot see a small
+# heading error (the beams only tilt, the readings change by 1/cos). Three
+# measurements along the heading can: every EVERY_N_CELLS cells, at a cell
+# the kart goes STRAIGHT through, the next leg starts with
+#     drive -f*L, measure  ->  drive +f*L, measure  ->  drive +f*L, measure
+# (f = LINE_FIT_MOVE_FRACTION, L the cell). Each side sonar's hit points --
+# measured and raytraced from the believed poses -- make two lines; the angle
+# between them is the heading error, their gap at the last stop the lateral
+# error (drift included). Left and right are averaged (best case); the front
+# cannot give a heading from stops along its own beam (its points coincide),
+# it gives the longitudinal error and an odometry scale check. One
+# re-anchor applies the three; the leg's goto then drives the kart onto the
+# corrected line.
+# ---------------------------------------------------------------------------
+MULTI_SENSOR_LINE_FIT_HEADING_CORRECTION_FEATURE = True
+MULTI_SENSOR_LINE_FIT_HEADING_CORRECTION_EVERY_N_CELLS = 6
+LINE_FIT_MOVE_FRACTION = 0.35
+# Side lines needed for a heading (1: one wall is enough; 2: only corridors).
+LINE_FIT_MIN_SIDE_LINES = 1
+# Only walls ONE cell away: a sonar is used only when its map wall is the
+# obstacle cell right next to the session cell (at (1,1): (0,1), (2,1),
+# (1,0), (1,2); an adjacent map edge counts). A cell without it does not run
+# the session -- it stays due for the next one that has it. The front faces
+# the leg's next (free) cell, so with this on it never gives a longitudinal.
+LINE_FIT_ADJACENT_WALLS_ONLY = True
+# The kart must face the leg's axis within this to start (stops along it).
+LINE_FIT_MAX_START_OFF_AXIS_DEG = 8.0
+# Gates: measured points this far (rms, m) off their fitted line = one bad
+# reading; headings past MAX = a wrong wall; two sides further apart than
+# AGREE = something else in view -- no heading then.
+LINE_FIT_MAX_RMS_M       = 0.006
+LINE_FIT_MAX_HEADING_DEG = 8.0
+LINE_FIT_SIDES_AGREE_DEG = 2.5
+# Heading corrections under this are noise (~0.6-1 deg per side over 0.9 L).
+LINE_FIT_MIN_HEADING_DEG = 0.4
+LINE_FIT_GAIN            = 1.0
+# Lateral / longitudinal from the same session, with the side sonars' and the
+# front's own wrong-wall limits.
+LINE_FIT_APPLY_LATERAL      = True
+LINE_FIT_APPLY_LONGITUDINAL = True
+LINE_FIT_MIN_CORRECTION_M   = 0.005
+
+# FEATURE FLAG (runner/line_fit.py preplanned_stops). Instead of backing up
+# -f*L in the cell it is in, the kart starts the session ONE CELL BEFORE: at
+# the boundary of A, when the line fit is due and the leg goes on straight to
+# B, it takes the leg over -- no goto to B's centre:
+#     drive ~L/2 (to just inside B), measure
+#     drive f*L, measure, ... while the stop is still on B's box
+# N stops, as many as fit between B's entry and the MEASURABLE END of B's
+# box: the last stop where f*L more would put the sonar on the next box. The
+# session cell is B (walls only on B's neighbours, LINE_FIT_ADJACENT_WALLS_ONLY).
+# The fit and the correction are the usual ones; then the kart has arrived at
+# B and B's arrival chain runs from the corrected pose (Recenter, ...).
+# Not possible from A (no wall on B's sides, a turn, a reverse leg): it stays
+# due for the next boundary. Off: the usual backwards three-stop session.
+PREPLANNED_LINE_FIT_HEADING_FIX = False
+# Every stop, give or take this much of drive error, must still be on B's box:
+# the first stop is this far inside B, the last this far from B's exit.
+PREPLANNED_LINE_FIT_EDGE_MARGIN_M = 0.01
+# Fewer stops than this fit on the box: not here.
+PREPLANNED_LINE_FIT_MIN_STOPS = 3
+# Upper bound with a small LINE_FIT_MOVE_FRACTION.
+PREPLANNED_LINE_FIT_MAX_STOPS = 8
 
 # ---------------------------------------------------------------------------
 # The fit itself (runner/scan_fit.py)
@@ -596,465 +901,9 @@ SWEEP_MAX_LOOKS_PER_ANGLE = 30
 SCAN_FIT_YIELD_S = 0.0005
 
 
-# ---------------------------------------------------------------------------
-# Camera pose fix (runner/camera_fix.py, runner/camera_fit.py)
-#
-# The camera sees where each wall stands on the floor (the floor-contact
-# profile, camera_link/contact_profile.py); that moves in the image when the
-# kart moves sideways or turns, and the pan servo turns the CAMERA instead of
-# the kart to look at the side walls. It resolves millimetres where the sonar
-# resolves centimetres.
-#
-# It works WITH the sonar correctors, not instead of them. At every boundary:
-#
-#     Recenter -> [closest obstacle reference | sweep, when due] -> camera
-#
-# The sonar correctors keep their own schedule and make the BIG corrections
-# (centimetres, physical moves); on the real tcc.maze, CLOSEST_OBSTACLE_AS_
-# REFERENCE alone holds for about three full 12-15 cell runs before the error
-# it leaves behind starts to matter. The camera runs last and makes only the
-# SMALL ones (CAMERA_FIX_SMALL_*): what the sonar leaves below its own
-# thresholds and quantisation, plus the heading error of every turn made at
-# the boundary -- the error that makes those runs drift in the first place.
-# ---------------------------------------------------------------------------
-CAMERA_FIX_ENABLED = True
-
-# Run one fix right after 'ok', before the first leg: it corrects the
-# operator's placement, and doubles as a health check of the calibration (a
-# kart placed carefully on the start cell should measure close to zero).
-CAMERA_FIX_AT_START = True
-
-# Hold the tilt servo at CAMERA_FIX_TILT_PCT for the whole run instead of
-# returning to the level home tilt between fixes. Tilt repeatability then stops
-# mattering: the head never leaves the tilt it was calibrated at.
-CAMERA_FIX_HOLD_TILT = True
-
-# Calibration file read by default (runner/camera_setup.py), relative to the
-# orquestrator directory. Missing is fine: the hardware defaults below are
-# used and the HUD says so.
-CAMERA_CALIB_DEFAULT_PATH = "camera_link/camera_calib.json"
-
-# -- Hardware: Raspberry Pi Camera rev 1.3 (OV5647) --------------------------
-# Server/proc_camera.py asks Picamera2 for a 400x300 video stream. libcamera
-# serves that from the OV5647's 640x480 mode, which reads a 2560x1920 window
-# of the sensor (binned) and the ISP scales it to 400x300. Pixel pitch is
-# 1.4 um and the lens is the stock 3.6 mm, so one stream pixel is
-# 2560*1.4/400 = 8.96 um of sensor and
-#
-#     f = 3.6 mm / 8.96 um = 401.8 px   (HFOV 52.9 deg, VFOV 41 deg)
-#
-# which matches the datasheet's 53.5 x 41.4 deg for the full sensor. The mode
-# table is the kart's own (`rpicam-hello --list-cameras`): 640x480 reads
-# (16, 0)/2560x1920. Were Picamera2 to pick the 1296x972 mode instead (the whole
-# 2592 px width), f would be 397 px -- 1.2% off, inside what intrinsics
-# calibration corrects anyway. These are
-# the defaults until `camera_calibrate.py intrinsics` measures the real lens;
-# the stock lens is close to distortion-free at this resolution.
-#
-# The kart's module is a clone sold as "OV5647 5MP, 3.6 mm, 60 deg". The 3.6 mm
-# is what is used here; the 60 deg fits neither axis (60 deg horizontal would be
-# f = 346 px, 60 deg diagonal f = 433 px, while 3.6 mm gives 53 x 41 deg, 64
-# diagonal), so it is taken as a rounded marketing figure. The lens is a screw
-# mount whose focus also shifts f a little -- measure it, and do not turn the
-# lens after calibrating.
-CAMERA_STREAM_SIZE = (400, 300)
-CAMERA_FOCAL_MM = 3.6
-CAMERA_PIXEL_UM = 1.4
-CAMERA_SENSOR_CROP_PX = 2560
-
-# -- Mount ------------------------------------------------------------------
-# Lens position relative to the kart's odometry centre (the (0, 0) the pose
-# tracks): 13 cm ahead, on the centre line, 10 cm above the floor -- the same
-# direction as the sonar. Measured at the fix tilt.
-CAMERA_LENS_FORWARD_M = 0.13
-CAMERA_LENS_LATERAL_M = 0.0
-CAMERA_LENS_HEIGHT_M = 0.10
-
-# Distance from the pan servo's axis to the lens, along the optical axis. A
-# side view moves the lens sideways by arm*sin(pan) -- 1.8 cm at 45 deg with
-# 2.5 cm -- which is the size of the error being measured, so it is modelled.
-# MEASURE IT: ruler from the pan shaft to the lens.
-CAMERA_PAN_ARM_M = 0.025
-
-# -- Servo head -------------------------------------------------------------
-# One CMD_SERVO unit is one servo degree: Server/servo.py drives
-# 500 + (angle + 10) / 0.09 us, i.e. 11.1 us per unit on a 2000 us / 180 deg
-# servo. Home values are CameraMirror's (camera level and centred).
-CAMERA_PAN_HOME_PCT = 50
-CAMERA_TILT_HOME_PCT = 37
-CAMERA_SERVO_DEG_PER_PCT = 1.0
-# Direction conventions. Check both on the bench with the overlay tool -- a
-# wrong sign shows as a mirrored or inverted model, not as a subtle error.
-# Tilt measured on the real kart (2026-11-04): 37 is level, 62 looks down at
-# the floor and 12 looks UP at the ceiling, so a HIGHER tilt is down -- the
-# opposite of the arrow keys' "DOWN lowers tilt" in main.py.
-CAMERA_PAN_LEFT_IS_HIGHER = True
-CAMERA_TILT_DOWN_IS_LOWER = False
-
-# Tilt held during fixes. Level, the floor contacts nearer than ~0.33 m fall
-# below the image, and those are the ones with the best resolution: with the
-# lens only 10 cm up, a contact moves f*h/r^2 px per metre -- 4 px/cm at
-# 0.3 m but 0.5 px/cm at 0.9 m. Pitched 25 deg down (62 = 37 + 25) the image
-# spans the floor from ~0.10 m ahead of the lens to past the range limit.
-CAMERA_FIX_TILT_PCT = 62
-
-# Views, as (name, pan in degrees relative to home, + = left). The side views
-# look straight at the current cell's own side walls, which is where lateral
-# offset shows best (a wall's contact row moves directly with it); the forward
-# view defines yaw. HFOV is ~53 deg, so +-45 covers +-72 deg around the leg.
-CAMERA_FIX_VIEWS = (("direita", -45.0), ("frente", 0.0), ("esquerda", 45.0))
-
-# Rows at the bottom of each view excluded from the profile (kart body, sonar
-# module). Per view in the calibration file once measured.
-CAMERA_FIX_IGNORE_BOTTOM_PX = 20
-
-# Every view is approached from the same side (from this many units below the
-# lowest pan), so servo backlash lands each view in the same place every time.
-CAMERA_FIX_PREPOSITION_PCT = 6
-
-# -- Timing -----------------------------------------------------------------
-# Same reasoning as RECENTER_SETTLE_S: let the chassis stop rocking.
-CAMERA_FIX_KART_SETTLE_S = 0.30
-# Head ringing after a pan move. Re-measure on the bench.
-CAMERA_FIX_SERVO_SETTLE_S = 0.50
-# Capture -> JPEG -> WiFi -> decode. A frame is only used if it was DECODED at
-# least this long after the head settled, so it was taken after it too.
-CAMERA_FIX_FRAME_LATENCY_S = 0.20
-# Wait for the kart to report the servo command (servo telemetry) at most
-# this long; a server that does not publish it just skips the wait.
-CAMERA_FIX_SERVO_ACK_TIMEOUT_S = 1.0
-# A view that has not produced its frames by then is skipped.
-CAMERA_FIX_VIEW_TIMEOUT_S = 2.5
-# Frames combined per view (median profile): one blurred frame cannot move it.
-CAMERA_FIX_FRAMES_PER_VIEW = 3
-
-# -- Profile and model ------------------------------------------------------
-# Beyond this floor range (from the point under the lens) a contact carries
-# almost no information at this camera height (see CAMERA_FIX_TILT_PCT), and
-# the map stops being a trustworthy description of the room.
-CAMERA_FIX_MAX_FLOOR_RANGE_M = 0.90
-CAMERA_FIX_COLUMN_STEP_PX = 4
-CAMERA_FIX_ROW_STEP_PX = 2
-CAMERA_FIX_MIN_RUN_PX = 3
-# Bearing resolution of the visibility raycast: 0.15 deg is 2.4 mm at 0.9 m
-# and 0.8 mm at 0.3 m, under a pixel everywhere in range.
-CAMERA_FIX_BEARING_STEP_DEG = 0.15
-
-# Wall/floor colour model (camera_link/floor_segmenter.py). The margin is how
-# far from a PREDICTED boundary a pixel must be to train on, larger than what
-# the pose error moves a boundary: ~4 px per cm near the kart, and f*tan(yaw)
-# sideways for a heading error -- 21 px at 3 deg, which is what a turn leaves
-# (the 12 px it was sized at for translation alone let vertical wall edges
-# into the wrong class in the closed loop).
-CAMERA_SEG_COMPONENTS = 2
-CAMERA_SEG_L_WEIGHT = 1.0 / 3.0
-CAMERA_SEG_LABEL_MARGIN_PX = 24
-# Self-training rounds after the seed (floor_segmenter.FloorSegmenter.train):
-# the model's own confident pixels (|LLR| > 2) retrain it, so the labels come
-# from colour and the map only says where the maze is.
-CAMERA_SEG_REFINE_ITERS = 2
-CAMERA_SEG_MIN_PIXELS = 300
-CAMERA_SEG_MIN_ACCURACY = 0.85
-
-# -- Cost -------------------------------------------------------------------
-# Residual per column = gap between the measured and the predicted contact
-# intervals, in units of PIXEL_SIGMA; Huber beyond HUBER_K, flat beyond
-# TRUNCATE_K so a person or a bag in view is a bounded outlier.
-CAMERA_FIX_PIXEL_SIGMA_PX = 1.5
-CAMERA_FIX_HUBER_K = 2.0
-CAMERA_FIX_TRUNCATE_K = 6.0
-# Neighbouring columns see the same wall edge, so their errors are not
-# independent. The cost and the information are divided by this.
-CAMERA_FIX_COLUMN_CORRELATION = 3.0
-# Systematic row error assumed per VIEW (px), on top of the column noise:
-# a whole view's boundary can sit a pixel high or low (segmentation, JPEG's
-# half-resolution chroma, tilt repeatability). Propagated into the reported
-# std (camera_fit._bias_cov), so a geometry where one view's offset can be
-# traded for lateral or yaw is reported unobservable instead of confidently
-# wrong. 0.7 px: the median per-view offset measured in the closed loop after
-# the segmentation fixes, which ranged 0.2 - 1.0 px.
-CAMERA_FIX_VIEW_BIAS_PX = 0.7
-
-# -- Search -----------------------------------------------------------------
-# Window: under half a cell, like SCAN_FIT_MAX_SHIFT_M -- a larger error is a
-# lost pose, and a wider window mostly finds the next cell's walls.
-CAMERA_FIX_SEARCH_HALF_M = 0.10
-CAMERA_FIX_SEARCH_HALF_YAW_DEG = 8.0
-CAMERA_FIX_COARSE_STEP_M = 0.02
-CAMERA_FIX_COARSE_STEP_YAW_DEG = 1.0
-# The coarse grid scores with the pixel sigma multiplied by this. Near a side
-# wall a contact moves ~4 px per cm of lateral, so a 2 cm step moves it ~8 px:
-# at the real sigma every candidate but the exact one is past the truncation,
-# the cost is a spike the grid steps over, and the coarse optimum is whichever
-# wrong candidate happens to clip fewest columns. Measured on the synthetic
-# corridor: at scale 1 the coarse stage missed a 3 cm / 2 deg offset outright;
-# widened, the basin is several grid steps wide and the fine stage (real sigma)
-# then resolves it.
-CAMERA_FIX_COARSE_SIGMA_SCALE = 4.0
-# Local minima of the coarse stage finished independently by Levenberg-
-# Marquardt; the cheapest result wins (see camera_fit.CameraFitter._basins).
-CAMERA_FIX_FINE_STARTS = 3
-# LM iterations per sigma level (coarse-scaled, 2x, real).
-CAMERA_FIX_LM_ITERATIONS = 12
-# Prior on the kart's yaw error. Honest, not tight: turns err by 1-5 deg (see
-# SWEEP_EVERY_N_LEGS), and against a single wall seen face-on lateral and yaw
-# trade off -- a tight prior would turn real yaw error into a confident wrong
-# lateral.
-CAMERA_FIX_YAW_PRIOR_DEG = 3.0
-# Weak prior on translation, so a direction the data cannot see (longitudinal
-# in a corridor) settles at zero instead of wherever the search started.
-CAMERA_FIX_TRANSLATION_PRIOR_M = 0.08
-# Side views' pan is uncertain by about this much (servo repeatability); the
-# fit absorbs it per view instead of reading it as kart yaw. 0 disables.
-CAMERA_FIX_PAN_NUISANCE_SIGMA_DEG = 1.0
-CAMERA_FIX_PAN_NUISANCE_HALF_DEG = 2.0
-
-# -- Gates ------------------------------------------------------------------
-CAMERA_FIX_MIN_HITS_PER_VIEW = 12
-CAMERA_FIX_MIN_HITS_TOTAL = 30
-CAMERA_FIX_MIN_INLIER_FRACTION = 0.6
-CAMERA_FIX_MAX_RMS_PX = 2.0
-# Marginal standard deviation above which an axis is reported unobservable.
-CAMERA_FIX_MAX_STD_LAT_M = 0.008
-CAMERA_FIX_MAX_STD_LONG_M = 0.010
-CAMERA_FIX_MAX_STD_YAW_DEG = 0.6
-CAMERA_FIX_MAX_LATERAL_M = SCAN_FIT_MAX_LATERAL_M
-CAMERA_FIX_MAX_LONG_M = 0.10
-CAMERA_FIX_MAX_YAW_DEG = 7.0
-# A second lateral hypothesis at least this far away must cost clearly more
-# (in noise units) than the best one, or lateral is ambiguous.
-CAMERA_FIX_AMBIGUITY_SEPARATION_M = 0.03
-CAMERA_FIX_AMBIGUITY_MIN_DELTA = 4.5
-# The fit must explain the image this much better than the uncorrected pose.
-CAMERA_FIX_MIN_IMPROVEMENT = 0.8
-# Below these -- or below twice the component's own standard deviation, when
-# that is larger -- the pose is "confirmed": nothing is applied. A dead-band,
-# so a well-centred kart is not re-anchored by noise at every cell; small
-# because fine corrections are the whole job now (see CAMERA_FIX_SMALL_*).
-CAMERA_FIX_CONFIRM_M = 0.004
-CAMERA_FIX_CONFIRM_YAW_DEG = 0.25
-CAMERA_FIX_YAW_GAIN = 1.0
-
-# -- Small vs big (runner/arrival_policy.py) ---------------------------------
-# The largest correction the camera applies from one fix.
-#
-# Translation is shared with the sonar correctors. A camera reading beyond
-# these is not applied; with CAMERA_FIX_ESCALATES the closest obstacle
-# reference / sweep runs right away, at this same boundary -- the tool that
-# moves the kart physically and has been proven on the real maze. Only when it
-# cannot run here (no usable side wall, a better one scheduled ahead) does the
-# camera apply its reading clamped to these, so a known error is not left
-# standing and a wrong fit cannot move the belief by more than this.
-#
-# 3 cm sits where the two meet: the closest obstacle reference only moves the
-# kart above CLOSEST_OBSTACLE_MINIMAL_DELTA_CM (3 cm) and only re-anchors
-# above RANGE_FIX_MIN_CORRECTION_M (2 cm), so everything under 3 cm is left
-# to the camera.
-#
-# Yaw is the camera's alone -- no sonar corrector observes heading -- so it is
-# never escalated, only clamped to CAMERA_FIX_SMALL_YAW_DEG per fix. 3 deg is
-# about one turn's worth of error (1-5 deg/turn, see SWEEP_EVERY_N_LEGS); a
-# larger accumulated error is worked down over successive boundaries. That is
-# also why the search window (CAMERA_FIX_SEARCH_HALF_YAW_DEG) and the
-# plausibility gate (CAMERA_FIX_MAX_YAW_DEG) reach past it: a heading 5 deg off
-# has to be MEASURABLE to be worked down at all -- measured in the closed loop,
-# with a 6 deg window an accurate -5.5 deg reading was refused on the window
-# edge, and from then on nothing could correct the heading.
-CAMERA_FIX_SMALL_LATERAL_M = 0.03
-CAMERA_FIX_SMALL_LONG_M = 0.03
-CAMERA_FIX_SMALL_YAW_DEG = 3.0
-CAMERA_FIX_ESCALATES = True
-
-# -- Step mode (replaces the gates and the small-vs-big table above) ---------
-# The camera only ever NUDGES the belief: every fix applies a bounded fraction
-# of its estimate, whatever the fit's confidence, and never escalates. The
-# reference swapping (closest obstacle reference / sweep) already removes the
-# gross errors; inside the 2 cm radius around the cell centre the kart is
-# still well localised, so a step of at most CAMERA_FIX_STEP_M can never push
-# a well-placed kart out of it on its own, and a consistent reading is worked
-# down over successive boundaries. Full precision is traded for that bound.
-#
-# With step mode on, the fit's quality gates (observability, inliers, window
-# edge, ambiguity, magnitude, improvement) are only reported, not enforced;
-# a fit is refused only when there is no data at all (no usable view, too few
-# contacts). False restores the gated behaviour above.
-CAMERA_FIX_STEP_MODE = True
-# Fraction of the estimate applied per fix, per axis.
-CAMERA_FIX_STEP_GAIN_LONG = 0.5
-CAMERA_FIX_STEP_GAIN_LAT = 0.5
-CAMERA_FIX_STEP_GAIN_YAW = 0.5
-# Largest step per fix: translation (norm of long+lat) and yaw. Both halved
-# (1 cm -> 0.5 cm, 2 deg -> 1 deg) after bench runs on the real kart
-# (2026-11-05). Trade-off: in tests/test_camera_closed_loop.py (3 deg/turn) a
-# 1 deg yaw cap let the departure from the centre line reach ~2.5 cm, where
-# 2 deg kept it under 2 cm (that test was tuned with 1 cm / 2 deg).
-CAMERA_FIX_STEP_M = 0.005
-CAMERA_FIX_STEP_YAW_DEG = 1.0
-# Sign of the applied yaw step: +1 corrects in the direction measured (what
-# the simulated closed loop wants); -1 turns a +theta reading into a -theta
-# correction, for trying an inverted sign on the real kart.
-CAMERA_FIX_STEP_YAW_SIGN = -1.0
-
-# -- Abort ------------------------------------------------------------------
-# The kart is presumed still from capture to the end of the fix.
-CAMERA_FIX_KART_MOVED_M = 0.005
-CAMERA_FIX_KART_MOVED_DEG = 0.5
-
-# -- Physical centring after a fix (runner/center_move.py) -------------------
-# Smallest corrected lateral offset from the cell centre worth driving out.
-CAMERA_FIX_LATERAL_MOVE_M = 0.03
-# When to drive it out:
-#   "always"        every fix over the threshold
-#   "before_turns"  only when the next leg starts with a turn of 45 deg or more,
-#                   or at the goal -- a straight next leg already removes the
-#                   offset with its own absolute goto (~6 deg turn1 for 3 cm
-#                   over 30 cm), while centring in place costs two turns
-#   "never"
-# "never" now that the camera only applies small corrections: physical moves
-# for large offsets are the closest obstacle reference's (it drives toward or
-# away from the side wall), and an offset under CAMERA_FIX_SMALL_LATERAL_M is
-# removed by the next leg's absolute goto anyway.
-CAMERA_FIX_MOVE_POLICY = "never"
-# How: "goto" sends the absolute goto to the centre straight away, which for a
-# mostly-lateral offset is turn ~90, creep, turn ~90 back -- the very turns
-# that create heading error. "backoff" first reverses CAMERA_FIX_BACKOFF_M
-# (gyro-held heading), so the goto approaches the centre at ~15 deg instead.
-CAMERA_FIX_MOVE_MODE = "backoff"
-CAMERA_FIX_BACKOFF_M = 0.12
-# Arrival tolerance of the centring goto, like Leg.ARRIVE_TOLERANCE_M.
-CAMERA_FIX_MOVE_ARRIVE_M = 0.03
-# After the centring move, look again (belief only, never a second move).
-CAMERA_FIX_REVERIFY = True
-
-# -- Diagnostics ------------------------------------------------------------
-# Per-view PNGs (frame, measured contacts, model before/after) and the per-
-# arrival CSV, under maze_solver/logs/.
-CAMERA_FIX_DEBUG_DUMP = True
+# Per-boundary CSV of what every corrector measured and did (runner/arrival_log.py,
+# maze_solver/logs/).
 ARRIVAL_LOG_ENABLED = True
 
-
-# ---------------------------------------------------------------------------
-# Camera pose fix v2 (runner/camera_fix_v2.py, runner/edge_match.py,
-# runner/camera_cells.py)
-#
-# Replaces the per-boundary v1 fix above when CAMERA_V2_ENABLED. The head
-# looks UP (box tops) and DOWN (floor contacts) at the centre pan, then at the
-# right pan, then at the left pan. Every box edge seen is compared with the
-# same edge in the maze ray caster's image at the believed pose: per point,
-# how far the real edge sits from the simulated one along the edge normal.
-#
-# Grouping: the centre pan's points split into the LEFT and RIGHT half planes
-# of the image; each side pan is one group; upper and lower edges stay apart.
-# A shift common to the two halves (and to the two side pans) is yaw; halves
-# moving apart / together (and the side pans moving opposite ways) is a
-# longitudinal offset. The numbers come from each point's sensitivity to yaw,
-# longitudinal and lateral, computed from the simulation itself.
-#
-# Then a STEP: the yaw is corrected by TURNING the kart (belief re-anchored to
-# the measured heading, then a turn back onto the grid axis), the longitudinal
-# only by re-anchoring the belief; lateral is estimated as a nuisance and left
-# to the closest obstacle reference. Measure again, until under the acceptance
-# thresholds or out of iterations.
-#
-# Slow (6 views per iteration, plus turns), so it is SCHEDULED like
-# NEXT_BEST_CLOSEST_AS_REFERENCE: due every CAMERA_V2_EVERY_N_CELLS cells, run
-# at a cell whose geometry suits it -- the current one if it does, else the
-# first on the plan within CAMERA_V2_MAX_NEXT_BEST_CELLS (legs drop to one cell
-# until there). Nothing suitable ahead: it stays due and the next boundary
-# looks again.
-# ---------------------------------------------------------------------------
-CAMERA_V2_ENABLED = True
-CAMERA_V2_AT_START = True
-
-# Head positions. Pans are the calibration's pan views; tilts are named
-# TiltCalibration entries -- "baixo" is the held tilt (CAMERA_FIX_TILT_PCT),
-# "cima" this many units. Visiting order is the order below, every time, so
-# servo hysteresis lands each view where `extrinsics` calibrated it.
-# 8: on the real kart, 15 left the top of the box two cells ahead (~32 deg up
-# from the lens) at the very top of the frame -- the tilt servo turns only
-# ~0.5 deg per unit up there. Until `extrinsics` measures it, this tilt's pitch
-# is derived with `tilt_deg_per_pct`, which is far off; the search of
-# `extrinsics` (--span-tilt) is wide for that reason.
-CAMERA_V2_TILT_UP_PCT = 8
-CAMERA_V2_PAN_ORDER = ("frente", "direita", "esquerda")
-CAMERA_V2_TILT_ORDER = ("cima", "baixo")
-# The pan whose points split into half planes (the one facing the leg).
-CAMERA_V2_SPLIT_PAN = "frente"
-
-# -- Scheduling (runner/camera_cells.py) ------------------------------------
-CAMERA_V2_EVERY_N_CELLS = 3
-CAMERA_V2_MAX_NEXT_BEST_CELLS = MAX_NEXT_BEST_CELLS
-# A good cell, judged from the heading the kart arrives with: the cell ahead
-# open (the camera needs distance), at least this many original walls among
-# front-left / front-right one cell ahead and the three cells two ahead, and
-# -- with REQUIRE_CORRIDOR -- walls on both sides of the kart's cell or of the
-# cell ahead.
-CAMERA_V2_MIN_FRONT_OBSTACLES = 2
-CAMERA_V2_REQUIRE_CORRIDOR = True
-
-# -- Edges and matching (runner/edge_match.py) ------------------------------
-# One simulated edge point every this many pixels along each edge.
-CAMERA_V2_EDGE_STEP_PX = 3
-# Edge points this close to the image border are not used.
-CAMERA_V2_EDGE_BORDER_PX = 6
-# Edges of boxes further than this from the lens are not used (small, and the
-# segmentation of a far box is unreliable).
-CAMERA_V2_MAX_EDGE_RANGE_M = 2.0
-# How far along the normal the real edge is searched for, px. Covers ~4 deg of
-# yaw at f ~ 380 px; a larger error is the closest obstacle reference's.
-CAMERA_V2_SEARCH_PX = 30
-# Robust loss on the per-point offsets: Huber beyond this, ignored beyond
-# CAMERA_V2_OUTLIER_K times it.
-CAMERA_V2_HUBER_PX = 2.0
-CAMERA_V2_OUTLIER_K = 3.0
-# Neighbouring points see the same edge; the information is divided by this.
-CAMERA_V2_POINT_CORRELATION = 3.0
-CAMERA_V2_MIN_POINTS_PER_GROUP = 15
-CAMERA_V2_MIN_POINTS = 60
-# A group whose points the fitted pose leaves this far off (median, px) is an
-# outlier (a person, a bag, a misread colour) and the fit is redone without it.
-CAMERA_V2_GROUP_MAX_RESIDUAL_PX = 4.0
-# Gauss-Newton passes per measurement: render at the estimate, re-match.
-CAMERA_V2_INNER_ITERATIONS = 3
-# Colour model: walls vs EVERYTHING ELSE (floor, the room above the boxes).
-CAMERA_V2_SEG_COMPONENTS = 3
-
-# -- Priors -----------------------------------------------------------------
-CAMERA_V2_YAW_PRIOR_DEG = 5.0
-CAMERA_V2_LONG_PRIOR_M = 0.05
-CAMERA_V2_LAT_PRIOR_M = 0.02
-# Side pans' servo repeatability, shared by both tilts of that pan.
-# 2 deg: the pan servo lands in ~10 deg jumps (feature sweep on the real kart);
-# even with the fixed visiting order a side view can land a degree or two off.
-CAMERA_V2_PAN_NUISANCE_SIGMA_DEG = 2.0
-# A pitch error shared by every view (calibration drift, kart not level).
-CAMERA_V2_PITCH_NUISANCE_SIGMA_DEG = 1.0
-# Coarse yaw grid tried before the fine fit: +- this, in these steps.
-CAMERA_V2_COARSE_YAW_DEG = 4.0
-CAMERA_V2_COARSE_YAW_STEP_DEG = 1.0
-# An axis whose standard deviation is above this is not stepped.
-CAMERA_V2_MAX_STD_YAW_DEG = 1.0
-CAMERA_V2_MAX_STD_LONG_M = 0.02
-
-# -- The measure -> step loop (runner/camera_fix_v2.py) ----------------------
-# The job is not precision: it is to stop the residual error the reference
-# swapping leaves from ACCUMULATING over a long run until the kart grazes a
-# wall. So two measurements at most, and "good enough" accepted early.
-CAMERA_V2_MAX_ITERATIONS = 2
-# Accepted (no more steps) when both are under these.
-CAMERA_V2_ACCEPT_YAW_DEG = 1.0
-CAMERA_V2_ACCEPT_LONG_M = 0.01
-# Step per iteration: gain x estimate, clamped.
-CAMERA_V2_YAW_GAIN = 1.0
-CAMERA_V2_LONG_GAIN = 1.0
-CAMERA_V2_MAX_YAW_STEP_DEG = 3.0
-CAMERA_V2_MAX_LONG_STEP_M = 0.01
-# Turns smaller than this are not issued (the belief is still corrected; the
-# next leg's absolute goto takes the rest).
-CAMERA_V2_MIN_TURN_DEG = 0.8
-# Sign of the applied yaw step. +1 is what the geometry says; if a real run
-# keeps stopping with "yaw divergiu", the sign is the first suspect.
-CAMERA_V2_YAW_SIGN = 1.0
-# The yaw reading after a step must not grow by more than this (deg), or the
-# loop stops: a wrong sign or a wrong match would otherwise be amplified.
-CAMERA_V2_DIVERGE_DEG = 0.5
+# The camera pose fix's constants (v1, v2 and the safety check) live in
+# runner/camera_fix_constants.py.

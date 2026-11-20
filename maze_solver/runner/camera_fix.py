@@ -54,16 +54,21 @@ from camera_link.contact_profile import (FREE, HIT, NEAR, extract_contact_profil
 from camera_link.floor_segmenter import FloorSegmenter
 from runner.camera_fit import (REFUSED, CameraFit, CameraFitter, FitParams,
                                ViewMeasurement)
-from runner.constants import (
-    CAMERA_FIX_FRAME_LATENCY_S, CAMERA_FIX_FRAMES_PER_VIEW,
-    CAMERA_FIX_KART_MOVED_DEG, CAMERA_FIX_KART_MOVED_M,
-    CAMERA_FIX_KART_SETTLE_S, CAMERA_FIX_MIN_HITS_PER_VIEW,
-    CAMERA_FIX_MIN_RUN_PX, CAMERA_FIX_PREPOSITION_PCT,
-    CAMERA_FIX_SERVO_ACK_TIMEOUT_S, CAMERA_FIX_SERVO_SETTLE_S,
-    CAMERA_FIX_VIEW_TIMEOUT_S, CAMERA_SEG_COMPONENTS, CAMERA_SEG_L_WEIGHT,
-    CAMERA_SEG_LABEL_MARGIN_PX, CAMERA_SEG_MIN_ACCURACY, CAMERA_SEG_MIN_PIXELS,
-    CAMERA_SEG_REFINE_ITERS,
-)
+from runner.camera_fix_constants import (CAMERA_FIX_FRAME_LATENCY_S,
+                                         CAMERA_FIX_FRAMES_PER_VIEW,
+                                         CAMERA_FIX_KART_MOVED_DEG,
+                                         CAMERA_FIX_KART_MOVED_M,
+                                         CAMERA_FIX_KART_SETTLE_S,
+                                         CAMERA_FIX_MIN_HITS_PER_VIEW,
+                                         CAMERA_FIX_MIN_RUN_PX,
+                                         CAMERA_FIX_PREPOSITION_PCT,
+                                         CAMERA_FIX_SERVO_ACK_TIMEOUT_S,
+                                         CAMERA_FIX_SERVO_SETTLE_S,
+                                         CAMERA_FIX_VIEW_TIMEOUT_S,
+                                         CAMERA_SEG_COMPONENTS, CAMERA_SEG_L_WEIGHT,
+                                         CAMERA_SEG_LABEL_MARGIN_PX,
+                                         CAMERA_SEG_MIN_ACCURACY, CAMERA_SEG_MIN_PIXELS,
+                                         CAMERA_SEG_REFINE_ITERS)
 from runner.contact_model import predict_at, vetoed_columns
 from runner.reference_renderer import render_labels, upsample_labels
 from runner.wall_world import WallWorld

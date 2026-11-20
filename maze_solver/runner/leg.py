@@ -68,6 +68,30 @@ cell centre on a straight corridor buys nothing -- the target is absolute, so
 one goto to the far centre lands just as well -- and costs a stop and a
 restart per cell. `retarget` cuts a run short in flight, which is how the
 runner stops the kart in front of a suspected obstacle.
+
+Reverse legs
+------------
+`reverse=True` drives a leg that leaves the cell straight BACK (180 deg from
+the kart's heading) in reverse instead of turning around: a small turn first
+if the kart is off the axis, then ONE `drive_distance` < 0 for the distance to
+the target centre along the leg (`goto` cannot do it: it always turns to face
+its target). Arrival is judged along the leg only -- the lateral offset a
+straight reverse cannot remove is left to the next leg's goto, which always
+starts with a +-90 deg turn (the runner only reverses then; see
+REVERSE_INSTEAD_OF_180). `target_theta` stays the TRAVEL direction, so the
+front sonar, which now looks back along the cells already driven, never
+stops a reverse leg as a suspect (LiveMazeRunner._check_suspect).
+
+Straight legs (TURNING_IS_UNSAFE)
+---------------------------------
+`straight=True` drives the leg with NO in-place turn at all: one
+`drive_distance` along the kart's CURRENT heading, for the distance to the
+target centre along the leg (over cos of the small angle off the axis).
+For a kart pressed against a side wall, where goto's turn1 toward the
+diagonal (and its turn2 at the end) would swing a corner into the wall.
+Arrival is judged along the leg only, like a reverse leg: the lateral
+offset stays for the next cell, whose sonars decide whether its leg is a
+goto again (see TURNING_IS_UNSAFE in constants.py).
 """
 import math
 import time
@@ -75,6 +99,7 @@ import time
 from shadow import KartLink, wrap, grid_heading_to_world_theta
 
 from src.solver import heading_between
+from runner.move_start import issue_stamp, still_starting
 
 
 def run_cells(from_cell, to_cell) -> int:
@@ -162,6 +187,8 @@ class Leg:
                 target_world=None,           # (wx, wy): center of to_cell
                 odom_target=None,            # (ox, oy, otheta_deg): same point
                 relative=False,
+                reverse=False,               # drive it backwards (see above)
+                straight=False,              # no in-place turn (see above)
         ):
         self.from_cell = from_cell
         self.to_cell = to_cell
@@ -180,9 +207,20 @@ class Leg:
         self.n_cells = run_cells(from_cell, to_cell)
         grid_heading = run_heading(from_cell, to_cell)
         self.target_theta = grid_heading_to_world_theta(grid_heading)
-        self._turn_delta = math.degrees(wrap(self.target_theta - current_world_theta))
+        self.reverse = bool(reverse)
+        self.straight = bool(straight) and not self.reverse
+        self._start_theta = current_world_theta
+        # Reversing, the kart FACES away from where it travels.
+        facing = self.target_theta + (math.pi if self.reverse else 0.0)
+        self._turn_delta = math.degrees(wrap(facing - current_world_theta))
         self._turn_left = self._turn_delta   # signed degrees still to be issued
-        if self.relative:
+        if self.straight:
+            self.phase = "straight"
+        elif self.reverse:
+            self.phase = ("reverse"
+                          if abs(self._turn_delta) <= self.TURN_TOLERANCE_DEG
+                          else "turn")
+        elif self.relative:
             self.phase = ("drive"
                           if abs(self._turn_delta) <= self.TURN_TOLERANCE_DEG
                           else "turn")
@@ -197,6 +235,7 @@ class Leg:
         self._issued = False
         self._seen_active = False
         self._active_by = None
+        self._start_cts = None
         self._turn_chunk = 0.0
         self._drive_origin = None
         self.guard_seen = False
@@ -210,7 +249,7 @@ class Leg:
             self._seen_active = True
         if self._seen_active:
             return False
-        return time.monotonic() < self._active_by
+        return still_starting(drive_tel, time.monotonic(), self._active_by, self._start_cts)
 
     def _needs_pre_turn(self) -> bool:
         """Whether the absolute path should slew the heading itself before
@@ -270,7 +309,11 @@ class Leg:
             self.odom_target = odom_target
         if not self._issued or self.phase == "turn":
             return
-        if self.phase == "goto":
+        if self.phase == "reverse":
+            link.drive_distance(-self._remaining_along(wx, wy), self.drive_speed)
+        elif self.phase == "straight":
+            link.drive_distance(self._straight_distance(wx, wy), self.drive_speed)
+        elif self.phase == "goto":
             link.goto(*self.odom_target)
         else:
             # drive_distance is relative to where the kart is NOW, while
@@ -283,9 +326,14 @@ class Leg:
         # have just ended, and the next frame must not judge the new one by it.
         self._seen_active = False
         self._active_by = time.monotonic() + self.START_GRACE_S
+        self._start_cts = issue_stamp(link)
 
     def poll(self, link: KartLink, drive_tel: dict, wx: float, wy: float) -> str:
         """Returns "pending", "arrived" or "blocked"."""
+        if self.phase == "reverse":
+            return self._poll_reverse(link, drive_tel, wx, wy)
+        if self.phase == "straight":
+            return self._poll_straight(link, drive_tel, wx, wy)
         if self.phase == "goto":
             return self._poll_goto(link, drive_tel, wx, wy)
         if self.phase == "turn":
@@ -301,6 +349,7 @@ class Leg:
             self._issued = True
             self._seen_active = False
             self._active_by = time.monotonic() + self.START_GRACE_S
+            self._start_cts = issue_stamp(link)
             self.guard_seen = False
             return "pending"
         if drive_tel.get("guard_blocked"):
@@ -326,6 +375,7 @@ class Leg:
             self._issued = True
             self._seen_active = False
             self._active_by = time.monotonic() + self.START_GRACE_S
+            self._start_cts = issue_stamp(link)
             return "pending"
         if self._wait_for_start(drive_tel):
             return "pending"
@@ -338,6 +388,11 @@ class Leg:
         # delta computation.
         self._turn_left -= self._turn_chunk
         self._issued = False
+        if self.reverse:
+            if abs(self._turn_left) > self.TURN_TOLERANCE_DEG:
+                return "pending"
+            self.phase = "reverse"
+            return "pending"
         if self.relative:
             if abs(self._turn_left) > self.TURN_TOLERANCE_DEG:
                 return "pending"   # re-issues the next chunk on the next frame
@@ -360,6 +415,7 @@ class Leg:
             self._issued = True
             self._seen_active = False
             self._active_by = time.monotonic() + self.START_GRACE_S
+            self._start_cts = issue_stamp(link)
             self.guard_seen = False
             return "pending"
         if drive_tel.get("guard_blocked"):
@@ -372,4 +428,65 @@ class Leg:
         ox, oy = self._drive_origin
         traveled = math.hypot(wx - ox, wy - oy)
         self.shortfall = self.cell_length * self.n_cells - traveled
+        return "blocked" if self.shortfall > self.ARRIVE_TOLERANCE_M else "arrived"
+
+    # -- reverse: one drive_distance < 0 -------------------------------------
+    def _remaining_along(self, wx, wy) -> float:
+        """Metres still to travel along the leg (target_theta) to the end
+        centre; the nominal run length without an absolute target."""
+        if self.target_world is None:
+            if self._drive_origin is None:
+                return self.cell_length * self.n_cells
+            ox, oy = self._drive_origin
+            return self.cell_length * self.n_cells - math.hypot(wx - ox, wy - oy)
+        tx, ty = self.target_world
+        return ((tx - wx) * math.cos(self.target_theta)
+                + (ty - wy) * math.sin(self.target_theta))
+
+    def _poll_reverse(self, link, drive_tel, wx, wy) -> str:
+        if not self._issued:
+            dist = max(0.0, self._remaining_along(wx, wy))
+            self._drive_origin = (wx, wy)
+            link.drive_distance(-dist, self.drive_speed)
+            self._issued = True
+            self._seen_active = False
+            self._active_by = time.monotonic() + self.START_GRACE_S
+            self._start_cts = issue_stamp(link)
+            self.guard_seen = False
+            return "pending"
+        if self._wait_for_start(drive_tel):
+            return "pending"
+        if drive_tel.get("goal_active"):
+            return "pending"
+        # Along the leg only: a reverse cannot take out a lateral offset, and
+        # the next leg's goto (a +-90 deg turn first) absorbs it.
+        self.shortfall = self._remaining_along(wx, wy)
+        return "blocked" if self.shortfall > self.ARRIVE_TOLERANCE_M else "arrived"
+
+    # -- straight: one drive_distance > 0, no turn (TURNING_IS_UNSAFE) -------
+    def _straight_distance(self, wx, wy) -> float:
+        """Along the CURRENT heading, so the kart covers the distance left
+        along the leg; never negative (a straight leg does not back up)."""
+        off = wrap(self._start_theta - self.target_theta)
+        return max(0.0, self._remaining_along(wx, wy)) / max(0.5, math.cos(off))
+
+    def _poll_straight(self, link, drive_tel, wx, wy) -> str:
+        if not self._issued:
+            self._drive_origin = (wx, wy)
+            link.drive_distance(self._straight_distance(wx, wy), self.drive_speed)
+            self._issued = True
+            self._seen_active = False
+            self._active_by = time.monotonic() + self.START_GRACE_S
+            self._start_cts = issue_stamp(link)
+            self.guard_seen = False
+            return "pending"
+        if drive_tel.get("guard_blocked"):
+            self.guard_seen = True
+        if self._wait_for_start(drive_tel):
+            return "pending"
+        if drive_tel.get("goal_active"):
+            return "pending"
+        # Along the leg only: the lateral offset that made the turn unsafe is
+        # not removed here; the next cell's sonars decide what comes next.
+        self.shortfall = self._remaining_along(wx, wy)
         return "blocked" if self.shortfall > self.ARRIVE_TOLERANCE_M else "arrived"

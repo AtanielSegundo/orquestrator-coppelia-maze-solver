@@ -97,12 +97,12 @@ from runner.camera_setup import (build_view_geometries,          # noqa: E402
                                  load_camera_calibration, resolve_calib_path,
                                  v2_views)
 from runner.edge_match import matching_cost, real_edges, solve_edges  # noqa: E402
-from runner.constants import (CAMERA_FIX_BEARING_STEP_DEG,       # noqa: E402
-                              CAMERA_FIX_COLUMN_STEP_PX,
-                              CAMERA_FIX_MAX_FLOOR_RANGE_M,
-                              CAMERA_FIX_ROW_STEP_PX, CAMERA_FIX_STEP_MODE,
-                              CAMERA_TILT_HOME_PCT, CAMERA_V2_SPLIT_PAN,
-                              KART_HOST, KART_PORT)
+from runner.constants import KART_HOST, KART_PORT  # noqa: E402
+from runner.camera_fix_constants import (CAMERA_FIX_BEARING_STEP_DEG,  # noqa: E402
+                                         CAMERA_FIX_COLUMN_STEP_PX,
+                                         CAMERA_FIX_MAX_FLOOR_RANGE_M,
+                                         CAMERA_FIX_ROW_STEP_PX, CAMERA_FIX_STEP_MODE,
+                                         CAMERA_TILT_HOME_PCT, CAMERA_V2_SPLIT_PAN)
 from runner.contact_model import interval_gaps, predict_at       # noqa: E402
 from runner.reference_renderer import FLOOR, WALL, render_labels  # noqa: E402
 from runner.view_geometry import build_view_geometry             # noqa: E402

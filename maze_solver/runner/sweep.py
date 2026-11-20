@@ -95,6 +95,7 @@ from runner.constants import (
 )
 from runner.range_fix import is_trusted_reading, predict_range
 from runner.scan_fit import ScanSample, fit_scan
+from runner.move_start import issue_stamp, still_starting
 
 
 def plan_angles(view, origin, cell_length, wx, wy, wth,
@@ -224,6 +225,7 @@ class Sweep:
         self._issued_from: Optional[float] = None
         self._seen_active = False
         self._active_by = 0.0
+        self._start_cts = None
         self._settle_until = 0.0
         self._readings: List[float] = []
         self._looks = 0
@@ -251,13 +253,14 @@ class Sweep:
             self._seen_active = True
         if self._seen_active:
             return False
-        return self._clock() < self._active_by
+        return still_starting(drive_tel, self._clock(), self._active_by, self._start_cts)
 
     def _issue_turn(self, wth: float, target: float) -> None:
         delta = math.degrees(_wrap(target - wth))
         self.link.turn(delta, 0.35)
         self._seen_active = False
         self._active_by = self._clock() + SWEEP_START_GRACE_S
+        self._start_cts = issue_stamp(self.link)
 
     # -- main poll ---------------------------------------------------------
     def poll(self, drive_tel: dict, wx: float, wy: float, wth: float) -> str:
@@ -472,6 +475,7 @@ class Sweep:
         self.link.drive_distance(move, RECENTER_SPEED)
         self._seen_active = False
         self._active_by = self._clock() + SWEEP_START_GRACE_S
+        self._start_cts = issue_stamp(self.link)
         self._phase = "moving"
         verb = "avancando" if move > 0 else "recuando"
         self.status = (f"recentrando lateral: {verb} {abs(move)*100:.1f} cm "

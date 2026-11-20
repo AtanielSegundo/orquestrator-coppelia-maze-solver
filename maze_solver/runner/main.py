@@ -46,6 +46,8 @@ from src.definitions import WINDOW
 from src.renders     import KartView, MazeView
 from src.solver      import RLSolver, resolve_maze, solve_bfs
 
+from runner.decision_log import is_verbose, set_verbose
+from runner.fast_mode import is_fast, set_fast
 from runner.build_parser     import build_parser
 from runner.cli_thread       import cli_thread
 from runner.live_maze_runner import LiveMazeRunner
@@ -59,6 +61,10 @@ def main():
     args = build_parser().parse_args()
     
     maze_path = resolve_maze(args.maze)
+    set_verbose(args.verbose or is_verbose())
+    set_fast(args.fast or is_fast())
+    if is_fast():
+        print("[INFO] FAST_MODE ligado")
     if maze_path is None:
         print(f"[ERROR] maze nao encontrado: {args.maze}")
         sys.exit(-1)
@@ -149,6 +155,17 @@ def main():
                     runner.resume()
                 elif name == "status":
                     print(f"[INFO] {runner.status}")
+                elif name == "verbose":
+                    want = (cmd_args[0].lower() in ("on", "1", "sim", "s", "true")
+                            if cmd_args else not is_verbose())
+                    set_verbose(want)
+                    print(f"[INFO] log de decisoes {'ligado' if want else 'desligado'}")
+                elif name == "fast":
+                    want = (cmd_args[0].lower() in ("on", "1", "sim", "s", "true")
+                            if cmd_args else not is_fast())
+                    set_fast(want)
+                    print(f"[INFO] FAST_MODE {'ligado' if want else 'desligado'} "
+                          f"(vale a partir da proxima sessao de sonares)")
                 elif name == "camfix":
                     runner.camera_fix_dry_run()
 
@@ -206,6 +223,8 @@ def main():
                 while (_cp := pr.get_char_pressed()) != 0:
                     if chr(_cp) == TRACK_GUI_KEYBOARD_SYMBOL:
                         track_gui_keys_mode = True
+                    elif chr(_cp) in "pP" and not track_gui_keys_mode:
+                        runner.toggle_policy()
                 
             if pr.is_key_down(K.KEY_LEFT):  
                 d_pan  += cam_step

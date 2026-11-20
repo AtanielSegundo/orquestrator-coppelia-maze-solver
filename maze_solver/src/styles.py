@@ -16,6 +16,7 @@ class HUDColors:
     outline_cell = pr.BLACK
     path_cell    = pr.Color(90,  150, 240, 110)
     trail_cell   = pr.Color(250, 204, 62,  110)
+    policy_arrow = pr.Color(120, 124, 140, 255)   # P: RL policy (viewer's C_ARROW)
     panel        = pr.Color(18,  20,  25,  255)
     panel_line   = pr.Color(60,  64,  76,  255)
     text         = pr.Color(238, 240, 246, 255)

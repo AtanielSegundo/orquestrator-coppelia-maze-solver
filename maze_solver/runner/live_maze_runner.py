@@ -15,33 +15,67 @@ import src.styles as styles
 from src.renders import HUDView, KartView, MazeView
 from src.solver import DIRECTIONS, solve_bfs, heading_between
 
-from runner.constants import (
-    CAIXA_COR, GRID_HEADING_LABEL, LIVE_RETRY_INTERVAL_S,
-    RANGE_FIX_MAX_PREDICTED_M, SCAN_FIT_MIN_SAMPLES,
-    OBSTACLE_DISTANCE_CM, SENSOR_CLEAR_CONFIRMATIONS,
-    SENSOR_FORWARD_OFFSET_M, SENSOR_FROZEN_TRAVEL_M,
-    OBSTACLE_HIT_DEPTH_M, OBSTACLE_ALIGN_TOLERANCE_DEG,
-    OBSTACLE_STEADY_SPEED_MPS, OBSTACLE_CONFIRM_S, OBSTACLE_SUSPECT_TIMEOUT_S,
-    SWEEP_EVERY_N_LEGS, LEG_MAX_CELLS, CLOSEST_OBSTACLE_AS_REFERENCE,
-    NEXT_BEST_CLOSEST_AS_REFERENCE, MAX_NEXT_BEST_CELLS,
-    CLOSEST_OBSTACLE_KEEPS_NEXT_HEADING,
-    ARRIVAL_LOG_ENABLED, CAMERA_FIX_AT_START, CAMERA_FIX_DEBUG_DUMP,
-    CAMERA_FIX_ENABLED, CAMERA_FIX_ESCALATES, CAMERA_FIX_HOLD_TILT,
-    CAMERA_FIX_MOVE_MODE, CAMERA_FIX_REVERIFY, CAMERA_FIX_YAW_GAIN,
-    CAMERA_V2_AT_START, CAMERA_V2_ENABLED, CAMERA_V2_EVERY_N_CELLS,
-    CAMERA_V2_MAX_NEXT_BEST_CELLS,
-)
+from runner.constants import (CAIXA_COR, GRID_HEADING_LABEL, LIVE_RETRY_INTERVAL_S,
+                              RANGE_FIX_MAX_PREDICTED_M, SCAN_FIT_MIN_SAMPLES,
+                              OBSTACLE_DISTANCE_CM, SENSOR_CLEAR_CONFIRMATIONS,
+                              SENSOR_FORWARD_OFFSET_M, SENSOR_FROZEN_TRAVEL_M,
+                              OBSTACLE_HIT_DEPTH_M, OBSTACLE_ALIGN_TOLERANCE_DEG,
+                              OBSTACLE_STEADY_SPEED_MPS, OBSTACLE_CONFIRM_S,
+                              OBSTACLE_SUSPECT_TIMEOUT_S, SWEEP_EVERY_N_LEGS,
+                              LEG_MAX_CELLS, CLOSEST_OBSTACLE_AS_REFERENCE,
+                              NEXT_BEST_CLOSEST_AS_REFERENCE, MAX_NEXT_BEST_CELLS,
+                              CLOSEST_OBSTACLE_KEEPS_NEXT_HEADING,
+                              SIDE_SONAR_ENABLED, SIDE_SONAR_TURN_MEASURE,
+                              SIDE_SONAR_FALLBACK, REVERSE_INSTEAD_OF_180,
+                              SONAR_PRELEG_MIN_TURN_DEG,
+    MULTI_SENSOR_LINE_FIT_HEADING_CORRECTION_FEATURE,
+    MULTI_SENSOR_LINE_FIT_HEADING_CORRECTION_EVERY_N_CELLS,
+    LINE_FIT_MAX_START_OFF_AXIS_DEG, LINE_FIT_MIN_HEADING_DEG, LINE_FIT_GAIN,
+    LINE_FIT_APPLY_LATERAL, LINE_FIT_APPLY_LONGITUDINAL, LINE_FIT_MIN_CORRECTION_M, ARRIVAL_LOG_ENABLED,
+    PREPLANNED_LINE_FIT_HEADING_FIX,
+    TURNING_IS_UNSAFE_FEATURE, TURNING_IS_UNSAFE_MAX_OFF_AXIS_DEG, TURNING_IS_UNSAFE_SIDE_CM,
+    FAST_SKIP_RECENTER, FAST_MEASURE_AFTER_TURN_ONLY, FAST_MEASURE_BEFORE_TIGHT_TURN,
+    SONAR_MAX_TURN_STEP_DEG)
+from runner.camera_fix_constants import (CAMERA_FIX_AT_START, CAMERA_FIX_DEBUG_DUMP,
+                                         CAMERA_FIX_ENABLED, CAMERA_FIX_ESCALATES,
+                                         CAMERA_FIX_HOLD_TILT, CAMERA_FIX_MOVE_MODE,
+                                         CAMERA_FIX_REVERIFY, CAMERA_FIX_YAW_GAIN,
+                                         CAMERA_V2_AT_START, CAMERA_V2_ENABLED,
+                                         CAMERA_V2_EVERY_N_CELLS,
+                                         CAMERA_V2_MAX_NEXT_BEST_CELLS,
+                                         CAMERA_SAFETY_ENABLED,
+                                         CAMERA_V2_LOCK_ON_TURN,
+                                         CAMERA_V2_SONAR_CHECK,
+                                         CAMERA_V2_CHECK_MIN_SHIFT_M,
+                                         CAMERA_V2_UNDONE_FRACTION,
+                                         CAMERA_V2_DISTRUST_AFTER,
+                                         CAMERA_V2_LOCK_TURN_DEG,
+                                         CAMERA_SAFETY_FORCE_AFTER_CELLS)
 from runner.arrival_log import ArrivalLog, _cm, _deg
 from runner.arrival_policy import MEASURE, START, VERIFY, plan_after_camera
 from runner.camera_cells import (best_heading, find_camera_cell, heading_deg,
                                  path_headings)
 from runner.camera_fix import CameraFix
+from runner.camera_fix_v2 import ACCEPTED as V2_ACCEPTED
+from runner.camera_fix_v2 import CORRECTED as V2_CORRECTED
 from runner.camera_fix_v2 import CameraFixV2
-from runner.camera_setup import build_view_geometries, load_camera_calibration
+from runner.camera_safety import INCONCLUSIVE as SAFETY_INCONCLUSIVE
+from runner.camera_safety import SAFETY, CameraSafetyCheck
+from runner.camera_setup import (build_view_geometries, hold_percents,
+                                 load_camera_calibration)
 from runner.center_move import CenterMove
 from runner.closest_obstacle import (ClosestObstacleFix, better_side,
                                      find_next_best, side_refs, snap_to_axis)
 from runner.leg import Leg, run_heading, straight_run_end
+from runner.policy_arrows import arrow_shape, came_from, heading_dir, incoming_dirs
+from runner.side_sonar import AFTER_CAMERA, PRE_LEG, SonarFix
+from runner.decision_log import pose as fmt_pose, vlog
+from runner.line_fit import (LineFitHeadingFix, preplanned_stops,
+                             readiness as line_fit_readiness)
+from runner.turn_clearance import turning_unsafe
+from runner.clearance_nb import envelope_turn_hits, warmup as clearance_warmup
+from runner.fast_mode import is_fast
+from runner.sonar_service import SonarService
 from runner.range_fix import RangeFix, is_trusted_reading, predict_range
 from runner.recenter import Recenter
 from runner.sweep import Sweep, plan_angles
@@ -99,6 +133,15 @@ class LiveMazeRunner:
     camera_fixes_done = 0
     _cells_since_camera = 0
     _camera_next = None
+    # Camera safety check (runner/camera_safety.py): the session, its last
+    # summary, and how many times it started the full fix.
+    safety_check = None
+    last_safety_summary = ""
+    safety_checks_done = 0
+    safety_triggers = 0
+    # Cells since the last camera v2 run that CORRECTED (None: never) -- an
+    # inconclusive check forces the fix past CAMERA_SAFETY_FORCE_AFTER_CELLS.
+    _cells_since_correction = None
 
     def __init__(self, sim, kart_base, motors, maze_path: str,
                 view: MazeView, kart_view: KartView,
@@ -123,6 +166,8 @@ class LiveMazeRunner:
         # Planner behind every route: solve_bfs, or an RLSolver (--rl). Both
         # take (view, start, goal) and return the cell list, [] if no route.
         self.solver      = solver
+        # P: RL policy arrows over the maze (only with --rl).
+        self.show_policy = False
 
         # Manual step gate: with `should_wait`, each leg is held at the cell
         # boundary until the operator calls release_step(). `_waiting_to_step`
@@ -179,11 +224,44 @@ class LiveMazeRunner:
         self._leg_max_cells = LEG_MAX_CELLS
         self._leg_max_cells_saved = LEG_MAX_CELLS
         self._side_ref_scheduled = False
+        # SIDE_SONAR_ENABLED: the side-sonar correction in flight, how many
+        # corrected the pose, and its last summary for the HUD.
+        self.side_sonar: Optional[SonarFix] = None
+        self.side_sonar_done = 0
+        self.last_side_sonar_summary = ""
+        # REVERSE_INSTEAD_OF_180: the last leg was driven in reverse -- the
+        # next one never is.
+        self._last_leg_reversed = False
+        # TURNING_IS_UNSAFE: (side, cm) while the kart is pressed against a
+        # wall (legs straight, one cell); the side medians of the last sonar
+        # measurement, valid while _sonar_fresh.
+        self.turning_unsafe: Optional[Tuple[str, float]] = None
+        self._side_cm: Optional[dict] = None
+        # CAMERA_V2_SONAR_CHECK: the world shift the running camera fix has
+        # applied, how many camera runs the sonars then undid, and whether
+        # the camera fix is off for the rest of the run because of it.
+        self._camera_world_shift = (0.0, 0.0)
+        self._camera_undone = 0
+        self._camera_distrusted = False
+        # The sonars measured since the kart last moved or turned (a leg, the
+        # turning fallback, the camera): no need to measure again before the
+        # next leg unless it turns. And the leg (from, to) the pre-leg
+        # measurement already ran for.
+        self._sonar_fresh = False
+        self._preleg_for = None
+        # MULTI_SENSOR_LINE_FIT_HEADING_CORRECTION_FEATURE: the session in
+        # flight, cells since the last one, the leg it was judged for, runs.
+        self.line_fit: Optional[LineFitHeadingFix] = None
+        self._cells_since_line_fit = 0
+        self._line_fit_for = None
+        self._line_fit_into = None     # PREPLANNED_LINE_FIT_HEADING_FIX: its cell
+        self.line_fits_done = 0
+        self.last_line_fit_summary = ""
         
         self._cells_since_sweep = 0     # cells, not legs -- see SWEEP_EVERY_N_LEGS
         # Camera pose fix v2 (CAMERA_V2_ENABLED): cells since the last one, and
-        # the cell ahead it was postponed to, as (plan index, cell) -- legs are
-        # one cell long while that is set (runner/camera_cells.py).
+        # the cell ahead it was postponed to, as (plan index, cell, heading) --
+        # while that is set, a leg ends at that cell (runner/camera_cells.py).
         self._cells_since_camera = 0
         self._camera_next: Optional[Tuple[int, Tuple[int, int]]] = None
         self.sweeps_done = 0
@@ -305,6 +383,13 @@ class LiveMazeRunner:
             return
         print(f"[INFO] conectando no kart ({self.ws_url}) ...")
         self.link = KartLink(self.ws_url, teleop=False)
+        self.link.on_command = self._log_command
+        # FAST_MODE's background sonar sampling: always running once connected
+        # (cheap), read only while the mode is on; kernels compiled meanwhile.
+        if getattr(self, "sonar_service", None) is not None:
+            self.sonar_service.stop()
+        self.sonar_service = SonarService(self.link).start()
+        clearance_warmup()
         self.link.reset_odometry()
         self.odom_ref = None
         self.mirror = SimMirror(self.sim, self.kart_base, self.motors, TiredWheel(),
@@ -323,10 +408,16 @@ class LiveMazeRunner:
             self.camera_stream = own if isinstance(own, MjpegCamera) else MjpegCamera(self.video_url)
             self._needs_start_fix = CAMERA_FIX_AT_START
             if CAMERA_FIX_HOLD_TILT:
-                self.camera.set_percents(self.camera_calib.pan_home_pct,
-                                         self.camera_calib.tilt_pct)
+                self.camera.set_percents(*hold_percents(self.camera_calib))
 
     # ---- start/goal, valid in both phases ----------------------------------
+    @staticmethod
+    def _log_command(msg: dict) -> None:
+        kind = msg.get("type", "?")
+        args = ", ".join(f"{k}={v:+.3f}" if isinstance(v, float) else f"{k}={v}"
+                         for k, v in msg.items() if k != "type")
+        vlog("kart", f"-> {kind}({args})")
+
     def _move_marker(self, name: str, cell):
         """render_maze() only draws the {tag}_start/{tag}_goal boxes once,
         from the .maze file's baked-in start/goal -- this is what keeps them
@@ -471,19 +562,20 @@ class LiveMazeRunner:
         """Move the sim pan/tilt joints by a relative amount (degrees); picked
         up next `step()` and pushed to the real servos too, so the real kart's
         camera shadows whatever the sim joints are set to."""
-        if self.camera_fix is not None:
+        if self.camera_fix is not None or self.safety_check is not None:
             return                  # the pose fix owns the head right now
         self.camera.nudge(d_pan_deg, d_tilt_deg)
 
     def look_forward(self):
         """Re-center the camera (sim + real) to its calibrated home pose --
-        at the fix tilt instead of the level one while a run holds it."""
-        if self.camera_fix is not None:
+        at the pose the safety check looks from (camera_setup.hold_percents)
+        instead of the level one while a run
+        holds it."""
+        if self.camera_fix is not None or self.safety_check is not None:
             return
         if (self.phase == "live" and self.camera_calib is not None
                 and CAMERA_FIX_HOLD_TILT):
-            self.camera.set_percents(self.camera_calib.pan_home_pct,
-                                     self.camera_calib.tilt_pct)
+            self.camera.set_percents(*hold_percents(self.camera_calib))
             return
         self.camera.look_forward()
 
@@ -523,6 +615,8 @@ class LiveMazeRunner:
         return True
 
     def _replan_live(self, current_cell):
+        vlog("plano", f"replanejando a partir de {current_cell} (estado {self.state}, "
+                      f"pedido={self.replan_requested}, obstaculos {sorted(self.view.obstacles)})")
         # A postponed side reference names a plan index; a new plan makes it
         # meaningless. The next boundary looks again on the new path.
         self._cancel_next_best("replanejado")
@@ -562,6 +656,7 @@ class LiveMazeRunner:
         
         if self.state in ("blocked", "waiting"):
             print(f"[INFO] caminho reaberto a partir de {current_cell} -- seguindo")
+        vlog("plano", f"novo caminho: {' '.join(str(c) for c in path)}")
         
         self.plan_path = path
         self.plan_index = 0
@@ -920,7 +1015,10 @@ class LiveMazeRunner:
         self.visited.extend(self.plan_path[first:first + cells])
         self.plan_index += cells
         self._cells_since_sweep += cells
+        self._cells_since_line_fit += cells
         self._cells_since_camera += cells
+        if self._cells_since_correction is not None:
+            self._cells_since_correction += cells
 
     def _carve_free(self, wx, wy, wth, length, hit_cell):
         """Un-discover the cells this reading just proved empty.
@@ -984,6 +1082,8 @@ class LiveMazeRunner:
         it -- a target recomputed from the moving belief would retreat exactly
         as fast as the kart advanced. See runner/recenter.py.
         """
+        vlog("chegada", f"em {self._nearest_cell(wx, wy)}, crenca {fmt_pose(wx, wy, wth)} "
+                        f"-- recentragem (sonar da frente)")
         self.recenter = Recenter(self.range_fix, self.link, wx, wy, wth)
 
     def _poll_recenter(self, drive_tel, wx, wy, wth):
@@ -1006,6 +1106,7 @@ class LiveMazeRunner:
             return
 
         summary = self.recenter.summary()
+        vlog("chegada", f"recentragem: {outcome} -- {summary}")
         if outcome == "giveup":
             print(f"[WARN] recentragem: {summary} -- corrigindo so a crenca")
             self._apply_range_fix(drive_tel, wx, wy, wth)
@@ -1018,12 +1119,448 @@ class LiveMazeRunner:
                                          self.recenter.attempts)
         self.recenter = None
         # Longitudinal axis is now as good as the sensor can make it, so hand
-        # over to the sweep for the lateral one. Chained here rather than in
-        # `_advance` so it only runs at a boundary that actually completed its
-        # recentring, never mid-leg.
-        self._start_sweep(wx, wy, wth)
+        # over to the lateral one: the side sonars, or (without them, or as
+        # their fallback) the sweep / closest obstacle reference. Chained here
+        # rather than in `_advance` so it only runs at a boundary that
+        # actually completed its recentring, never mid-leg.
+        self._start_lateral(wx, wy, wth)
 
-    # ---- angular sweep (2-DOF: the lateral axis nothing else sees) --------
+    # ---- side sonars (runner/side_sonar.py) ----------------------------------
+    def _start_lateral(self, wx, wy, wth):
+        """The lateral correction of this boundary: all the sonars when on
+        (no turn; the turning reference only as their fallback, see
+        _poll_side_sonar), else the sweep / closest obstacle reference."""
+        if SIDE_SONAR_ENABLED and self.link is not None:
+            turn = self._next_leg_turn(wth)
+            if (is_fast() and FAST_MEASURE_AFTER_TURN_ONLY and SIDE_SONAR_TURN_MEASURE
+                    and turn is not None and abs(turn) >= SONAR_PRELEG_MIN_TURN_DEG):
+                tight = self._tight_turn(wx, wy, wth, turn)
+                if tight is None:
+                    vlog("rapido", f"a proxima perna vira {abs(turn):.0f} deg: sem medida "
+                                   f"na chegada, so depois do giro")
+                    self._sonar_fresh = False
+                    return False
+                vlog("rapido", f"a proxima perna vira {abs(turn):.0f} deg numa celula "
+                               f"apertada (o envelope encosta em {tight}): mede na chegada")
+            vlog("chegada", "sonares (frente + laterais), sem giro")
+            self.side_sonar = SonarFix(self.view, self.origin, self.cell_length,
+                                       self.link, wx, wy, wth,
+                                       turn_speed=self.turn_speed,
+                                       service=getattr(self, "sonar_service", None))
+            return True
+        vlog("chegada", "sonares laterais desligados -> varredura / referencia lateral")
+        return self._start_sweep(wx, wy, wth)
+
+    # ---- heading + lateral from fitted sonar lines (runner/line_fit.py) -----
+    def _start_line_fit(self, frm, to, reverse, wx, wy, wth) -> bool:
+        """When due (every MULTI_SENSOR_LINE_FIT_HEADING_CORRECTION_EVERY_N_CELLS
+        cells), the leg frm -> to goes straight on from the kart's heading, the
+        body clears -f*L .. +f*L along it and the map gives the side sonars a
+        wall at every stop: the leg starts with the three-stop session
+        instead. Not possible here: it stays due for the next boundary."""
+        if (not MULTI_SENSOR_LINE_FIT_HEADING_CORRECTION_FEATURE
+                or not SIDE_SONAR_ENABLED or self.link is None):
+            return False
+        if self._line_fit_for == (frm, to):
+            return False
+        self._line_fit_for = (frm, to)
+        if self._cells_since_line_fit < MULTI_SENSOR_LINE_FIT_HEADING_CORRECTION_EVERY_N_CELLS:
+            return False
+
+        def no(why):
+            vlog("linha", f"{frm} -> {to}: nao roda aqui ({why}) -- continua devida")
+            return False
+
+        if reverse:
+            return no("perna de re")
+        leg_th = grid_heading_to_world_theta(run_heading(frm, to))
+        off = abs(math.degrees(wrap(leg_th - wth)))
+        if off > LINE_FIT_MAX_START_OFF_AXIS_DEG:
+            return no(f"a perna comeca com giro de {off:.0f} deg")
+        if PREPLANNED_LINE_FIT_HEADING_FIX:
+            return self._start_preplanned_line_fit(frm, to, wx, wy, wth, no)
+        sides, why, block = line_fit_readiness(self.view, self.origin, self.cell_length,
+                                               wx, wy, wth)
+        if block is not None:
+            detail = "; ".join(f"{t}: {w}" for t, w in why.items())
+            return no(block + (f" ({detail})" if detail else ""))
+        vlog("linha", f"{frm} -> {to}: tres paradas ao longo da perna, laterais {sides}, "
+                      f"crenca {fmt_pose(wx, wy, wth)}")
+        print(f"[INFO] reta dos sonares em {frm}: tres paradas antes da perna para {to}")
+        self.line_fit = LineFitHeadingFix(self.view, self.origin, self.cell_length,
+                                          self.link, wx, wy, wth)
+        return True
+
+    def _start_preplanned_line_fit(self, frm, to, wx, wy, wth, no) -> bool:
+        """PREPLANNED_LINE_FIT_HEADING_FIX: the session runs on the leg's next
+        cell, driven from here in place of the goto to its centre -- ~L/2 to
+        just inside it, then f*L per stop up to the measurable end of its box
+        (line_fit.preplanned_stops). The kart arrives there with the fit
+        made; _poll_line_fit hands the cell to its arrival chain."""
+        into = tuple(self.plan_path[self.plan_index + 1])
+        if self.view.is_wall(into):
+            return no(f"{into} bloqueada")
+        moves, sides, why, block = preplanned_stops(self.view, self.origin,
+                                                    self.cell_length, wx, wy, wth, into)
+        if block is not None:
+            detail = "; ".join(f"{t}: {w}" for t, w in why.items())
+            return no(f"na celula seguinte {into}: {block}"
+                      + (f" ({detail})" if detail else ""))
+        vlog("linha", f"{frm} -> {to}: reta pre-planejada em {into}, {len(moves)} paradas "
+                      f"({', '.join(f'{m * 100:+.1f}' for m in moves)} cm), laterais {sides}, "
+                      f"crenca {fmt_pose(wx, wy, wth)}")
+        print(f"[INFO] reta dos sonares pre-planejada: {frm} -> {into} em "
+              f"{len(moves)} paradas, sem goto ao centro")
+        self.line_fit = LineFitHeadingFix(self.view, self.origin, self.cell_length,
+                                          self.link, wx, wy, wth,
+                                          moves=moves, cell=into)
+        self._line_fit_into = into
+        self._line_fit_leg = (frm, to)
+        return True
+
+    def _finish_preplanned_line_fit(self, fix, wx, wy, wth):
+        """The preplanned session took the leg's place: the kart is in the
+        session cell (or, cut short, still before it). Arrive there like a
+        leg would, from the (corrected) pose."""
+        into, self._line_fit_into = getattr(self, "_line_fit_into", None), None
+        self._waiting_to_step = False
+        self._step_released = False
+        self._line_fit_for = None
+        self._preleg_for = None
+        self._last_leg_reversed = False
+        pose = self.last_world_pose or (wx, wy, wth)
+        here = self._nearest_cell(pose[0], pose[1])
+        if here == into:
+            self._advance_plan(1)
+            self._cells_since_line_fit = 0
+            self._dismissed.clear()
+        else:
+            # Not again for this leg (whatever cut it short may still be
+            # there): it stays due, the leg's goto goes on from here.
+            self._line_fit_for = getattr(self, "_line_fit_leg", None)
+            print(f"[WARN] reta pre-planejada terminou em {here}, nao em {into} -- "
+                  f"a perna sai dali")
+        self._begin_arrival(MEASURE, *pose)
+
+    def _poll_line_fit(self, drive_tel, wx, wy, wth):
+        """Drive the session; once over, apply heading, lateral and
+        longitudinal in ONE re-anchor at the current odometry sample (the
+        leg's goto then drives the kart onto the corrected line)."""
+        fix = self.line_fit
+        if fix.poll(drive_tel, wx, wy, wth) == "pending":
+            self.status = f"reta dos sonares: {fix.status}"
+            return
+        self.line_fit = None
+        self._cells_since_line_fit = 0
+        self.line_fits_done += 1
+        self._sonar_fresh = True
+        # Read where the kart now is only if the session got to its last stop.
+        self._side_cm = (fix.stops[-1].medians if len(fix.stops) == len(fix.moves)
+                         else None)
+        summary = fix.summary()
+        self.last_line_fit_summary = summary
+        res = fix.result
+        dth = dx = dy = 0.0
+        applied = []
+        if res is not None:
+            th0 = fix.stops[0].pose[2]
+            left = (-math.sin(th0), math.cos(th0))
+            fwd = (math.cos(th0), math.sin(th0))
+            if res.heading is not None and abs(math.degrees(res.heading)) >= LINE_FIT_MIN_HEADING_DEG:
+                dth = LINE_FIT_GAIN * res.heading
+                applied.append(f"heading {math.degrees(dth):+.2f} deg")
+            if (LINE_FIT_APPLY_LATERAL and res.lateral is not None
+                    and abs(res.lateral) >= LINE_FIT_MIN_CORRECTION_M):
+                dx += res.lateral * left[0]
+                dy += res.lateral * left[1]
+                applied.append(f"lateral {res.lateral * 100:+.1f} cm")
+            if (LINE_FIT_APPLY_LONGITUDINAL and res.longitudinal is not None
+                    and abs(res.longitudinal) >= LINE_FIT_MIN_CORRECTION_M):
+                dx += res.longitudinal * fwd[0]
+                dy += res.longitudinal * fwd[1]
+                applied.append(f"longitudinal {res.longitudinal * 100:+.1f} cm")
+        if applied:
+            odom, _wheel = self.link.latest()
+            rel = self.mirror.relative(odom, self.odom_ref)
+            corrected = (wx + dx, wy + dy, wth + dth)
+            self.mirror.reanchor(rel, corrected)
+            self.mirror.apply_world_pose(*corrected)
+            self.last_world_pose = corrected
+            self._update_kart_view(*corrected)
+            if res.lateral is not None:
+                self._cells_since_sweep = 0
+                self._cancel_next_best("reta dos sonares corrigiu a pose")
+        print(f"[INFO] reta dos sonares #{self.line_fits_done}: {summary} -> "
+              f"{'aplicado: ' + ', '.join(applied) if applied else 'nada aplicado'}")
+        vlog("linha", f"aplicado: {', '.join(applied) or 'nada'}; kart andou "
+                      f"{fix.moved_m * 100:+.1f} cm "
+                      f"{'(chegada na celula seguinte)' if fix.preplanned else '(a perna segue dali)'}")
+        log = getattr(self, "arrival_log", None)
+        if log is not None:
+            cell = self._nearest_cell(wx, wy)
+            fmt = lambda v, k: "" if v is None else f"{v * k:.2f}"
+            log.record({"t": time.strftime("%H:%M:%S"), "kind": "reta dos sonares",
+                        "cell": f"{cell[0]}_{cell[1]}",
+                        "lf_heading_deg": fmt(None if res is None else res.heading,
+                                              180.0 / math.pi),
+                        "lf_lat_cm": fmt(None if res is None else res.lateral, 100.0),
+                        "lf_long_cm": fmt(None if res is None else res.longitudinal, 100.0),
+                        "lf_summary": summary})
+        if fix.preplanned:
+            self._finish_preplanned_line_fit(fix, wx, wy, wth)
+
+    def _start_preleg(self, frm, to, reverse, wx, wy, wth) -> bool:
+        """Right before the leg frm -> to: make its turn HERE, in steps, with
+        all the sonars read after each step (SIDE_SONAR_TURN_MEASURE), or --
+        when it needs no turn -- read them once if the kart moved or turned
+        since they were last read. True when a session started."""
+        if not SIDE_SONAR_ENABLED or self.link is None:
+            return False
+        if self._preleg_for == (frm, to):
+            return False
+        facing = grid_heading_to_world_theta(run_heading(frm, to))
+        if reverse:
+            facing += math.pi
+        turn = abs(math.degrees(wrap(facing - wth)))
+        turn_to = (wrap(facing) if SIDE_SONAR_TURN_MEASURE
+                   and turn >= SONAR_PRELEG_MIN_TURN_DEG else None)
+        why = (f"perna {frm} -> {to}{' de re' if reverse else ''}: virar para "
+               f"{math.degrees(wrap(facing)):+.0f} deg, faltam {turn:.1f} deg")
+        if turn_to is None and self._sonar_fresh:
+            vlog("pre-perna", f"{why}; giro fica para o goto (< "
+                              f"{SONAR_PRELEG_MIN_TURN_DEG:.0f} deg) e a medida e "
+                              f"recente -- sem sessao")
+            return False
+        measure_first = not self._sonar_fresh
+        first_why = "nao (medida recente)" if self._sonar_fresh else "sim"
+        if (measure_first and is_fast() and FAST_MEASURE_AFTER_TURN_ONLY
+                and turn_to is not None):
+            # The measurement after the turn sees both axes -- unless the cell
+            # is tight: then the belief the turn is checked from is measured.
+            tight = self._tight_turn(wx, wy, wth, math.degrees(wrap(facing - wth)))
+            if tight is None:
+                measure_first = False
+                first_why = "nao (rapido: so depois do giro)"
+            else:
+                first_why = f"sim (rapido, celula apertada: envelope encosta em {tight})"
+        vlog("pre-perna", f"{why}; {'gira aqui em passos medindo' if turn_to is not None else 'sem giro'}"
+                          f", medir antes={first_why}")
+        self._preleg_for = (frm, to)
+        self.side_sonar = SonarFix(self.view, self.origin, self.cell_length,
+                                   self.link, wx, wy, wth, turn_to=turn_to,
+                                   turn_speed=self.turn_speed,
+                                   measure_first=measure_first,
+                                   purpose=PRE_LEG,
+                                   service=getattr(self, "sonar_service", None))
+        return True
+
+    def _tight_turn(self, wx, wy, wth, turn_deg: float):
+        """FAST_MEASURE_BEFORE_TIGHT_TURN: the wall cell some pose of the
+        envelope would touch making the first step of a `turn_deg` turn
+        here, or None (clear, or the rule off)."""
+        if not FAST_MEASURE_BEFORE_TIGHT_TURN:
+            return None
+        step = math.copysign(min(abs(turn_deg), SONAR_MAX_TURN_STEP_DEG), turn_deg)
+        return envelope_turn_hits(self.view, self.origin, self.cell_length, wx, wy, wth,
+                                  math.radians(step))
+
+    def _next_leg_turn_deg(self, wth: float):
+        """Degrees the kart must turn to start the next leg from here (reverse
+        legs face backwards), or None when there is no next leg."""
+        turn = self._next_leg_turn(wth)
+        return None if turn is None else abs(turn)
+
+    def _next_leg_turn(self, wth: float):
+        """Signed degrees (+ = ccw) of that turn, or None."""
+        if not self.plan_path or self.plan_index + 1 >= len(self.plan_path):
+            return None
+        end = straight_run_end(self.plan_path, self.plan_index, self._leg_max_cells)
+        frm, to = self.plan_path[self.plan_index], self.plan_path[end]
+        h = run_heading(frm, to)
+        if h is None:
+            return None
+        facing = grid_heading_to_world_theta(h)
+        if self._reverse_leg(end, wth, log=False):
+            facing += math.pi
+        return math.degrees(wrap(facing - wth))
+
+    def _poll_side_sonar(self, drive_tel, wx, wy, wth):
+        """Drive the side-sonar session one frame; once over, apply its
+        anchor shift. The lateral axis of the next leg corrected: the interval
+        of the turning reference restarts and a NEXT_BEST cell postponed
+        earlier is dropped. Not corrected: the turning reference runs as the
+        fallback (SIDE_SONAR_FALLBACK), on its own interval and NEXT_BEST
+        rules."""
+        fix = self.side_sonar
+        if fix.poll(drive_tel, wx, wy, wth) == "pending":
+            self.status = f"sonares: {fix.status}"
+            return
+        self.side_sonar = None
+        self._sonar_fresh = True
+        self._side_cm = getattr(fix, "last_side_cm", None)
+        summary = fix.summary()
+        self.last_side_sonar_summary = summary
+        if self._arrival is not None:
+            self._arrival["sonar_after_camera" if fix.purpose == AFTER_CAMERA
+                          else "side_sonar"] = fix
+        elif fix.purpose == PRE_LEG and self.arrival_log is not None:
+            cell = self._nearest_cell(wx, wy)
+            self.arrival_log.record(self._sonar_row(fix, {
+                "t": time.strftime("%H:%M:%S"), "kind": PRE_LEG,
+                "cell": f"{cell[0]}_{cell[1]}"}))
+        if fix.anchor_shift is not None:
+            dx, dy = fix.anchor_shift
+            self.mirror.shift_anchor(dx, dy)
+            self._note_big("sonares laterais", math.hypot(dx, dy))
+            wx, wy = wx + dx, wy + dy
+            self.mirror.apply_world_pose(wx, wy, wth)
+            self.last_world_pose = (wx, wy, wth)
+            self._update_kart_view(wx, wy, wth)
+        if fix.succeeded:
+            self.side_sonar_done += 1
+        shift = fix.anchor_shift
+        if fix.purpose == AFTER_CAMERA:
+            self._judge_camera(fix)
+        vlog("sonares", f"{fix.purpose}: lateral_ok={fix.lateral_ok} "
+                        f"longitudinal_ok={fix.longitudinal_ok} girou={fix.turned} "
+                        f"ancora {'nada' if shift is None else f'({shift[0] * 100:+.1f}, {shift[1] * 100:+.1f}) cm'}"
+                        + (f", recusado: {fix.refused}" if fix.refused else ""))
+        if fix.lateral_ok:
+            vlog("sonares", "lateral corrigido -> zera o intervalo da referencia com giro "
+                            "e cancela NEXT_BEST pendente")
+            self._cells_since_sweep = 0
+            self._cancel_next_best("sonares laterais corrigiram a pose")
+            print(f"[INFO] sonares ({fix.purpose}) #{self.side_sonar_done}: {summary}")
+            return
+        print(f"[INFO] sonares ({fix.purpose}): {summary}")
+        if fix.purpose == AFTER_CAMERA:
+            return          # judged in _judge_camera; no fallback from here
+        if fix.purpose == PRE_LEG:
+            vlog("sonares", "pre-perna sem lateral: sem fallback (a chegada ja teve o dela)")
+            return          # the arrival already had its chance at the fallback
+        vlog("sonares", f"lateral nao corrigido -> fallback com giro: "
+                        f"{'sim' if SIDE_SONAR_FALLBACK else 'desligado'}")
+        if SIDE_SONAR_FALLBACK:
+            self._start_sweep(wx, wy, wth)
+
+    def _judge_camera(self, fix):
+        """Did the sonars, measuring right after a camera correction, undo
+        it? `undone` is the share of the camera's world shift the sonar
+        correction points back along (1 = all of it, < 0 = it confirms)."""
+        cx, cy = getattr(self, "_camera_check_shift", (0.0, 0.0))
+        sx, sy = fix.anchor_shift or (0.0, 0.0)
+        norm2 = cx * cx + cy * cy
+        if norm2 < CAMERA_V2_CHECK_MIN_SHIFT_M ** 2:
+            verdict, undone = "camera quase nao moveu a crenca", None
+        elif not (fix.lateral_ok or fix.longitudinal_ok):
+            verdict, undone = "sonares sem leitura para conferir", None
+        else:
+            undone = -(sx * cx + sy * cy) / norm2
+            if undone >= CAMERA_V2_UNDONE_FRACTION:
+                self._camera_undone += 1
+                verdict = (f"CAMERA INSERIU ERRO: o sonar desfez {undone * 100:.0f}% do "
+                           f"que ela aplicou ({math.sqrt(norm2) * 100:.1f} cm) "
+                           f"[{self._camera_undone}x nesta corrida]")
+            else:
+                verdict = (f"sonar compativel com a camera (desfez {undone * 100:.0f}% "
+                           f"de {math.sqrt(norm2) * 100:.1f} cm)")
+        level = "WARN" if verdict.startswith("CAMERA INSERIU") else "INFO"
+        print(f"[{level}] conferencia camera x sonar: {verdict}")
+        vlog("camera", f"conferencia: camera ({cx * 100:+.1f}, {cy * 100:+.1f}) cm, sonar "
+                       f"({sx * 100:+.1f}, {sy * 100:+.1f}) cm -> {verdict}")
+        if self._arrival is not None:
+            self._arrival["cam_check"] = (math.sqrt(norm2), undone, verdict)
+        if (CAMERA_V2_DISTRUST_AFTER and not self._camera_distrusted
+                and self._camera_undone >= CAMERA_V2_DISTRUST_AFTER):
+            self._camera_distrusted = True
+            print(f"[WARN] a camera inseriu erro {self._camera_undone}x -- correcao da "
+                  f"camera DESLIGADA pelo resto da corrida (CAMERA_V2_DISTRUST_AFTER)")
+
+    def _unsafe_text(self) -> str:
+        tag, cm = self.turning_unsafe
+        return f"sonar {'esquerdo' if tag == 'left' else 'direito'} {cm:.1f} cm"
+
+    def _straight_leg(self, frm, to, reverse, wth) -> bool:
+        """TURNING_IS_UNSAFE: enter the mode when a side sonar of the last
+        measurement (taken HERE, facing the leg: _sonar_fresh) read at or
+        under TURNING_IS_UNSAFE_SIDE_CM; leave it only when a fresh
+        measurement has every side over it. In the mode the leg is one cell
+        driven straight (Leg straight=True) -- unless it is a reverse leg
+        (straight already) or the kart is too far off the leg's axis."""
+        if not TURNING_IS_UNSAFE_FEATURE:
+            return False
+        was = getattr(self, "turning_unsafe", None)
+        self.turning_unsafe = was
+        side_cm = (getattr(self, "_side_cm", None)
+                   if getattr(self, "_sonar_fresh", False) else None)
+        if side_cm is None:
+            if was is not None:
+                vlog("inseguro", f"{frm} -> {to}: sem leitura lateral recente -- "
+                                 f"continua TURNING_IS_UNSAFE ({self._unsafe_text()})")
+        else:
+            now = turning_unsafe(side_cm)
+            fmt = lambda v: "-" if v is None else f"{v:.1f}"
+            sides = f"E {fmt(side_cm.get('left'))} D {fmt(side_cm.get('right'))} cm"
+            self.turning_unsafe = now
+            if now is not None and was is None:
+                print(f"[WARN] TURNING_IS_UNSAFE em {frm}: {self._unsafe_text()} "
+                      f"(<= {TURNING_IS_UNSAFE_SIDE_CM:.1f}) -- pernas retas ate os "
+                      f"sonares passarem da margem")
+            elif now is None and was is not None:
+                print(f"[INFO] TURNING_IS_UNSAFE terminou em {frm}: {sides} "
+                      f"(> {TURNING_IS_UNSAFE_SIDE_CM:.1f}) -- volta ao goto")
+            vlog("inseguro", f"{frm} -> {to}: laterais {sides}, "
+                             f"{'INSEGURO' if now else 'ok'}")
+        if self.turning_unsafe is None:
+            return False
+        if reverse:
+            vlog("inseguro", f"{frm} -> {to}: perna de re (ja e reta)")
+            return False
+        leg_th = grid_heading_to_world_theta(run_heading(frm, to))
+        off = abs(math.degrees(wrap(leg_th - wth)))
+        if off > TURNING_IS_UNSAFE_MAX_OFF_AXIS_DEG:
+            print(f"[WARN] TURNING_IS_UNSAFE em {frm}, mas o kart esta {off:.0f} deg fora "
+                  f"do eixo da perna (> {TURNING_IS_UNSAFE_MAX_OFF_AXIS_DEG:.0f}) -- "
+                  f"usando goto assim mesmo")
+            return False
+        return True
+
+    def _reverse_leg(self, end: int, wth: float, log: bool = True) -> bool:
+        """REVERSE_INSTEAD_OF_180: drive plan_path[plan_index] ->
+        plan_path[end] backwards? Only when it leaves straight back from the
+        kart's heading, the leg after it starts with a +-90 deg turn, and the
+        last leg was not reversed already."""
+        frm, to = self.plan_path[self.plan_index], self.plan_path[end]
+
+        def no(why):
+            if log:
+                vlog("re", f"{frm} -> {to}: frente, {why}")
+            return False
+
+        if not REVERSE_INSTEAD_OF_180:
+            return False
+        h = run_heading(frm, to)
+        if h is None:
+            return no("sem rumo")
+        leg_th = grid_heading_to_world_theta(h)
+        back = abs(math.degrees(wrap(leg_th - wth)))
+        if back < 135.0:
+            return no(f"nao e meia-volta (perna a {back:.0f} deg do rumo atual)")
+        if self._last_leg_reversed:
+            return no("a perna anterior ja foi de re")
+        if end + 1 >= len(self.plan_path):
+            return no("ultima perna do caminho (nada vira 90 depois)")
+        nh = heading_between(self.plan_path[end], self.plan_path[end + 1])
+        if nh is None:
+            return no("sem rumo da perna seguinte")
+        turn = abs(math.degrees(wrap(grid_heading_to_world_theta(nh) - leg_th)))
+        if abs(turn - 90.0) >= 1.0:
+            return no(f"a perna seguinte vira {turn:.0f} deg, nao 90")
+        if log:
+            vlog("re", f"{frm} -> {to}: DE RE (meia-volta de {back:.0f} deg, a seguinte "
+                       f"{to} -> {self.plan_path[end + 1]} vira 90)")
+        return True
+
     def _start_sweep(self, wx, wy, wth):
         """Begin an angular sweep at a cell boundary, if one is due AND the map
         says there is something to measure against.
@@ -1055,6 +1592,8 @@ class LiveMazeRunner:
         sweep never runs.
         """
         if self._cells_since_sweep < SWEEP_EVERY_N_LEGS:
+            vlog("lateral", f"referencia com giro nao devida ({self._cells_since_sweep} de "
+                            f"{SWEEP_EVERY_N_LEGS} celula(s))")
             return False
         if CLOSEST_OBSTACLE_AS_REFERENCE:
             return self._start_side_ref(wx, wy, wth)
@@ -1163,6 +1702,7 @@ class LiveMazeRunner:
         if self._next_best is not None:
             index, cell, side = self._next_best
             if self.plan_index < index:
+                vlog("lateral", f"referencia adiada para {cell}: ainda nao chegou")
                 return False          # not there yet: on, one cell at a time
             self._end_next_best()
             if self.plan_index == index and self.plan_path[index] == cell:
@@ -1173,12 +1713,25 @@ class LiveMazeRunner:
               and self._schedule_next_best()):
             return False
 
+        keep = self._next_leg_heading()
+        if force is None and keep is not None:
+            # Prefer the side the next leg turns to: the turn out IS the
+            # leg's turn, and the session stays facing it -- no extra turn.
+            turn = wrap(keep - snap_to_axis(wth))
+            if abs(abs(turn) - math.pi / 2) < math.radians(1.0):
+                side = 1 if turn > 0 else -1
+                refs = side_refs(self.view, self.origin, self.cell_length, wx, wy, wth)
+                if refs[side].usable:
+                    force = side
         fix = ClosestObstacleFix(self.view, self.origin, self.cell_length,
                                  self.link, wx, wy, wth,
                                  last_turn=self._last_side_turn,
                                  turn_speed=self.turn_speed,
                                  force_side=force,
-                                 keep_heading=self._next_leg_heading())
+                                 keep_heading=keep)
+        vlog("lateral", f"referencia com giro: lados {fix.sides}, forcado {force}, "
+                        f"manter rumo {None if keep is None else round(math.degrees(keep))}, "
+                        f"adiada={scheduled}" + (f", recusada: {fix.refused}" if fix.refused else ""))
         if fix.refused is not None:
             self.last_sweep_summary = fix.summary()
             print(f"[INFO] referencia lateral: {fix.summary()} -- tento na proxima")
@@ -1396,8 +1949,8 @@ class LiveMazeRunner:
             print("[ERROR] camfix: so ao vivo, com a camera configurada")
             return False
         if any(s is not None for s in (self.leg, self.recenter, self.sweep,
-                                       self.side_ref, self.camera_fix,
-                                       self.center_move)):
+                                       self.side_ref, self.side_sonar, self.camera_fix,
+                                       self.center_move, self.safety_check)):
             print("[ERROR] camfix: espere o kart parar (perna/correcao em curso)")
             return False
         self.camera_fix = (self._make_camera_v2("manual", act=False) if CAMERA_V2_ENABLED
@@ -1437,6 +1990,13 @@ class LiveMazeRunner:
             else:
                 self.camera_fix = self._make_camera_fix(START)
             return
+        if is_fast() and FAST_SKIP_RECENTER:
+            # The front sonar corrects the belief in the sonar session and the
+            # next leg's absolute goto closes the gap: no physical recentring.
+            vlog("rapido", f"em {self._nearest_cell(wx, wy)}: sem recentragem fisica")
+            self._start_lateral(wx, wy, wth)
+            self._continue_arrival()
+            return
         self._start_recenter(wx, wy, wth)
 
     def _continue_arrival(self):
@@ -1444,6 +2004,7 @@ class LiveMazeRunner:
         over -- called after each of them polls. Once per boundary."""
         arr = self._arrival
         if (arr is None or arr.get("camera_started") or self.recenter is not None
+                or self.side_sonar is not None
                 or self.sweep is not None or self.side_ref is not None):
             return
         arr["camera_started"] = True
@@ -1451,10 +2012,72 @@ class LiveMazeRunner:
             return
         if CAMERA_V2_ENABLED:
             pose = getattr(self, "last_world_pose", None)
-            if pose is not None:
-                self._start_camera_v2(MEASURE, *pose)
+            if pose is not None and not self._start_camera_v2(MEASURE, *pose):
+                # Not measuring here: the quick look forward instead.
+                self._start_safety_check()
         else:
             self.camera_fix = self._make_camera_fix(MEASURE)
+
+    # ---- camera safety check (runner/camera_safety.py) -----------------------
+    #
+    # At every boundary the scheduled fix does not run at: one look forward
+    # with the head where it already is. Past the safety margin, the full fix
+    # runs right there -- due or not, cancelling a postponed one, and
+    # restarting the interval like any other fix.
+    def _start_safety_check(self):
+        if not CAMERA_SAFETY_ENABLED or not self._camera_ready():
+            return
+        world = build_wall_world(self.view, self.origin, self.cell_length,
+                                 inset=self.camera_calib.wall_inset_m,
+                                 box_height=self.camera_calib.box_height_m)
+        self.safety_check = CameraSafetyCheck(self.camera_calib, self.camera,
+                                              self.camera_stream, self.link, world,
+                                              self.odom_ref)
+
+    def _poll_safety_check(self, drive_tel, odom, wx, wy, wth):
+        check = self.safety_check
+        if check.poll(drive_tel, odom, wx, wy, wth) == "pending":
+            self.status = f"checagem da camera: {check.status}"
+            return
+        self.safety_check = None
+        res = check.result
+        self.safety_checks_done += 1
+        self.last_safety_summary = res.summary()
+        if self._arrival is not None:
+            self._arrival["safety"] = res
+        since = self._cells_since_correction
+        forced = (not res.triggers and res.outcome == SAFETY_INCONCLUSIVE
+                  and CAMERA_SAFETY_FORCE_AFTER_CELLS > 0
+                  and (since is None or since >= CAMERA_SAFETY_FORCE_AFTER_CELLS))
+        if not res.triggers and not forced:
+            print(f"[INFO] checagem da camera ({res.duration_s:.1f} s): {res.summary()}")
+            return
+        self.safety_triggers += 1
+        self._cancel_camera_next("checagem de seguranca")
+        cell = self._nearest_cell(wx, wy)
+        face, _q = best_heading(self.view, cell, self._here_headings(wth))
+        if face is None:
+            face = snap_to_axis(wth)
+        if forced:
+            ago = "nenhuma ainda" if since is None else f"a ultima ha {since} celula(s)"
+            print(f"[WARN] checagem da camera inconclusiva e sem correcao recente ({ago}) -- "
+                  f"{res.summary()} -- forcando a correcao da camera em {cell} virado para "
+                  f"{heading_deg(face)} deg")
+            self.last_camera_summary = f"checagem inconclusiva: correcao forcada em {cell}"
+        else:
+            print(f"[WARN] checagem da camera: FORA da margem de seguranca -- {res.summary()} "
+                  f"-- rodando a correcao da camera em {cell} virado para "
+                  f"{heading_deg(face)} deg")
+            self.last_camera_summary = f"checagem fora da margem: corrigindo em {cell}"
+        if self._arrival is not None:
+            self._arrival["safety_forced"] = forced
+        locked = self._camera_turn_lock(wth)
+        if locked is not None:
+            print(f"[INFO] camera v2 (seguranca) travada em {cell}: {locked}")
+            return
+        if CAMERA_V2_LOCK_ON_TURN:
+            face = snap_to_axis(wth)
+        self.camera_fix = self._make_camera_v2(SAFETY, face_theta=face)
 
     def _note_big(self, kind: str, shift_m: float):
         """Record what the big lateral corrector did at this boundary."""
@@ -1480,12 +2103,13 @@ class LiveMazeRunner:
     # CAMERA_V2_EVERY_N_CELLS cells, it runs at the current boundary if the
     # cell suits it facing the kart's heading or the next leg's
     # (runner/camera_cells.py); otherwise the first suitable cell within
-    # CAMERA_V2_MAX_NEXT_BEST_CELLS on the plan is chosen and legs drop to one
-    # cell until it is reached. Nothing suitable ahead: it runs HERE anyway,
+    # CAMERA_V2_MAX_NEXT_BEST_CELLS on the plan is chosen and the legs are cut
+    # so one ends there. Nothing suitable ahead: it runs HERE anyway,
     # facing the least bad of the two headings -- a measurement in a poor
     # place beats letting the error grow for another interval.
     def _make_camera_v2(self, purpose: str, act: bool = True,
                         face_theta: Optional[float] = None) -> CameraFixV2:
+        self._camera_world_shift = (0.0, 0.0)
         world = build_wall_world(self.view, self.origin, self.cell_length,
                                  inset=self.camera_calib.wall_inset_m,
                                  box_height=self.camera_calib.box_height_m)
@@ -1506,23 +2130,54 @@ class LiveMazeRunner:
                     out.append(th)
         return out
 
+    def _camera_turn_lock(self, wth) -> Optional[str]:
+        """Why the camera fix may not run here (CAMERA_V2_LOCK_ON_TURN): the
+        next leg starts with a turn. None when it may."""
+        if (not CAMERA_V2_LOCK_ON_TURN or not self.plan_path
+                or self.plan_index + 1 >= len(self.plan_path)):
+            return None
+        end = straight_run_end(self.plan_path, self.plan_index, self._leg_max_cells)
+        frm, to = self.plan_path[self.plan_index], self.plan_path[end]
+        facing = grid_heading_to_world_theta(run_heading(frm, to))
+        if self._reverse_leg(end, wth, log=False):
+            facing += math.pi
+        turn = abs(math.degrees(wrap(facing - wth)))
+        if turn < CAMERA_V2_LOCK_TURN_DEG:
+            return None
+        return f"a proxima perna {frm} -> {to} comeca com giro de {turn:.0f} deg"
+
+    def _camera_headings(self, wth):
+        """Headings the camera may face here: only the kart's own when locked."""
+        return [snap_to_axis(wth)] if CAMERA_V2_LOCK_ON_TURN else self._here_headings(wth)
+
     def _start_camera_v2(self, purpose: str, wx, wy, wth) -> bool:
         """Start the v2 fix here if it is due (or at the start) and this cell
         suits it, postpone it to a suitable cell ahead, or -- due and nothing
         suitable ahead -- run it here anyway. True when it started."""
         cell = self._nearest_cell(wx, wy)
         face, why = None, ""
+        if self._camera_distrusted:
+            vlog("camera", "desligada (inseriu erro que os sonares desfizeram)")
+            return False
         if self._camera_next is not None:
             index, target, theta = self._camera_next
             if self.plan_index < index:
-                return False                    # not there yet: on, one cell at a time
+                return False                    # not there yet: the leg ends there
             self._camera_next = None
             if self.plan_index == index and self.plan_path[index] == target:
                 face, why = theta, "celula boa escolhida antes"
         elif purpose != START and self._cells_since_camera < CAMERA_V2_EVERY_N_CELLS:
             return False
+        locked = self._camera_turn_lock(wth)
+        if locked is not None:
+            self.last_camera_summary = f"travada em {cell}: {locked} -- continua devida"
+            print(f"[INFO] camera v2 ({purpose}) {self.last_camera_summary}")
+            vlog("camera", f"travada em {cell}: {locked}")
+            return False
+        if CAMERA_V2_LOCK_ON_TURN and face is not None:
+            face = snap_to_axis(wth)            # never a turn to face something else
         if face is None:
-            theta, quality = best_heading(self.view, cell, self._here_headings(wth))
+            theta, quality = best_heading(self.view, cell, self._camera_headings(wth))
             if quality is None:
                 return False
             if quality.ok:
@@ -1535,7 +2190,8 @@ class LiveMazeRunner:
                 return False
             else:
                 found = find_camera_cell(self.view, self.plan_path, self.plan_index,
-                                         CAMERA_V2_MAX_NEXT_BEST_CELLS)
+                                         CAMERA_V2_MAX_NEXT_BEST_CELLS,
+                                         straight_only=CAMERA_V2_LOCK_ON_TURN)
                 if found is not None:
                     index, th = found
                     self._camera_next = (index, self.plan_path[index], th)
@@ -1543,12 +2199,14 @@ class LiveMazeRunner:
                         f"devida; adiada para {self.plan_path[index]} virado para "
                         f"{heading_deg(th)} deg ({cell}: {quality.reason})")
                     print(f"[INFO] camera v2 {self.last_camera_summary} "
-                          f"-- uma celula por vez ate la")
+                          f"-- a perna termina la, sem parar antes")
                     return False
                 face = theta
                 why = (f"sem celula boa nas proximas {CAMERA_V2_MAX_NEXT_BEST_CELLS}, "
                        f"medindo assim mesmo: {quality.reason}")
         turn = math.degrees(math.remainder(face - wth, 2 * math.pi))
+        vlog("camera", f"{purpose}: mede em {cell} virado para {heading_deg(face)} deg "
+                       f"({why}), giro antes {turn:+.1f} deg")
         self.last_camera_summary = (f"medindo em {cell} virado para {heading_deg(face)} deg "
                                     f"({why})")
         print(f"[INFO] camera v2 ({purpose}): {self.last_camera_summary}"
@@ -1562,16 +2220,19 @@ class LiveMazeRunner:
                   f"-- continua devida")
             self._camera_next = None
 
-    def _apply_camera_v2_step(self, rel, capture_pose, a, psi):
-        """Re-anchor the belief by `a` along the capture heading and `psi` of
-        heading (CameraFixV2 then turns the kart back onto the axis)."""
+    def _apply_camera_v2_step(self, rel, capture_pose, a, psi, b=0.0):
+        """Re-anchor the belief by `a` along the capture heading, `b` to its
+        left and `psi` of heading (CameraFixV2 then turns the kart back onto
+        the axis, or toward the centre line when `b` moved it off)."""
         x0, y0, th0 = self.mirror.world_pose_of(rel)
         c, s = math.cos(capture_pose[2]), math.sin(capture_pose[2])
-        corrected = (x0 + c * a, y0 + s * a, th0 + psi)
+        corrected = (x0 + c * a - s * b, y0 + s * a + c * b, th0 + psi)
+        cx, cy = self._camera_world_shift
+        self._camera_world_shift = (cx + c * a - s * b, cy + s * a + c * b)
         self.mirror.reanchor(rel, corrected)
         if self._arrival is not None:
             pa, pb, ppsi = self._arrival.get("applied", (0.0, 0.0, 0.0))
-            self._arrival["applied"] = (pa + a, pb, ppsi + psi)
+            self._arrival["applied"] = (pa + a, pb + b, ppsi + psi)
         self._replace_views(*corrected)
 
     def _poll_camera_v2(self, drive_tel, odom, wx, wy, wth):
@@ -1593,9 +2254,25 @@ class LiveMazeRunner:
         self._cells_since_camera = 0
         if self._arrival is not None:
             self._arrival["camera_v2"] = res
-        if res.applied_long or res.applied_yaw or res.turned_deg:
+        applied = bool(res.applied_long or res.applied_yaw or res.applied_lat
+                       or res.turned_deg)
+        if applied:
             self.camera_fixes_done += 1
+        if applied or res.outcome in (V2_ACCEPTED, V2_CORRECTED):
+            self._cells_since_correction = 0
         print(f"[INFO] camera v2 ({fix.purpose}): {res.summary()}")
+        if (applied and CAMERA_V2_SONAR_CHECK and SIDE_SONAR_ENABLED
+                and self.link is not None):
+            # Every camera correction is checked by all the sonars right away:
+            # what they correct next is compared with what the camera applied.
+            sx, sy = self._camera_world_shift
+            vlog("camera", f"aplicou ({sx * 100:+.1f}, {sy * 100:+.1f}) cm, girou "
+                           f"{res.turned_deg:+.1f} deg -> varredura dos sonares para conferir")
+            self._camera_check_shift = (sx, sy)
+            self.side_sonar = SonarFix(self.view, self.origin, self.cell_length,
+                                       self.link, wx, wy, wth,
+                                       turn_speed=self.turn_speed, purpose=AFTER_CAMERA,
+                                       service=getattr(self, "sonar_service", None))
 
     def _poll_camera_fix(self, drive_tel, odom, wx, wy, wth):
         fix = self.camera_fix
@@ -1704,6 +2381,17 @@ class LiveMazeRunner:
         elif CAMERA_FIX_REVERIFY and self._camera_ready():
             self.camera_fix = self._make_camera_fix(VERIFY)
 
+    @staticmethod
+    def _sonar_row(side, row):
+        """The sonar session's CSV columns, added to `row`."""
+        shift = side.anchor_shift
+        row.update(side_ok="1" if side.lateral_ok else "0",
+                   side_used="+".join(f"{label.split()[0]}:{r.tag}"
+                                      for label, r in side.used),
+                   side_shift_cm=_cm(math.hypot(*shift) if shift else None),
+                   side_summary=side.summary())
+        return row
+
     def _finalize_arrival(self):
         """Close the boundary: one CSV row with what every corrector did and
         the camera's estimate of how far from the cell centre the kart was
@@ -1725,6 +2413,15 @@ class LiveMazeRunner:
         first, last, moves = arr.get("recenter", (None, None, ""))
         row.update(recenter_first_cm=_cm(first), recenter_last_cm=_cm(last),
                    recenter_moves=moves)
+        side = arr.get("side_sonar")
+        if side is not None:
+            self._sonar_row(side, row)
+        check = arr.get("cam_check")
+        if check is not None:
+            norm, undone, verdict = check
+            row.update(cam_shift_cm=_cm(norm),
+                       cam_sonar_undo_pct="" if undone is None else f"{undone * 100:.0f}",
+                       cam_sonar_check=verdict)
         applied = arr.get("applied")
         if applied is not None:
             row.update(cam_applied_long_cm=_cm(applied[0]),
@@ -1771,13 +2468,32 @@ class LiveMazeRunner:
             if verify.fit is not None:
                 row["verify_lat_cm"] = _cm(verify.fit.lateral)
                 row["verify_yaw_deg"] = _deg(verify.fit.yaw)
+        safety = arr.get("safety")
+        if safety is not None:
+            row.update(safety_outcome=safety.outcome, safety_reason=safety.reason,
+                       safety_fit_px=(f"{safety.fit_px:.2f}"
+                                      if math.isfinite(safety.fit_px) else ""),
+                       safety_matched_pct=(f"{safety.matched * 100:.0f}"
+                                           if math.isfinite(safety.matched) else ""),
+                       safety_yaw_deg=_deg(safety.yaw), safety_long_cm=_cm(safety.long),
+                       safety_lat_cm=_cm(safety.lat),
+                       safety_duration_s=f"{safety.duration_s:.1f}")
         self.arrival_log.record(row)
 
     def _advance(self, drive_tel, wx, wy, wth, odom=None):
+        # Any session that may move or turn the kart: the sonars must be read
+        # again before the next leg (_start_preleg).
+        if any(getattr(self, name, None) is not None
+               for name in ("recenter", "sweep", "side_ref", "camera_fix",
+                            "center_move")):
+            self._sonar_fresh = False
         # The camera fix and the centring move own the kart (and the head)
         # while they run, exactly like the sonar sessions below.
         if self.camera_fix is not None:
             self._poll_camera_fix(drive_tel, odom, wx, wy, wth)
+            return
+        if self.safety_check is not None:
+            self._poll_safety_check(drive_tel, odom, wx, wy, wth)
             return
         if self.center_move is not None:
             self._poll_center_move(drive_tel, wx, wy, wth)
@@ -1793,6 +2509,13 @@ class LiveMazeRunner:
             return
         # Same exclusivity as recentring, and for the same reason: a sweep is
         # issuing its own turns, so no leg may start on top of them.
+        if self.line_fit is not None:
+            self._poll_line_fit(drive_tel, wx, wy, wth)
+            return
+        if self.side_sonar is not None:
+            self._poll_side_sonar(drive_tel, wx, wy, wth)
+            self._continue_arrival()
+            return
         if self.sweep is not None:
             self._poll_sweep(drive_tel, wx, wy, wth)
             self._continue_arrival()
@@ -1838,9 +2561,14 @@ class LiveMazeRunner:
             # A straight stretch is one leg: one goto to the far centre, no
             # stop on the cells in between (see LEG_MAX_CELLS; 1 while a
             # postponed side reference is still ahead).
-            max_cells = 1 if self._camera_next is not None else self._leg_max_cells
-            to = self.plan_path[straight_run_end(self.plan_path, self.plan_index,
-                                                 max_cells)]
+            end = straight_run_end(self.plan_path, self.plan_index, self._leg_max_cells)
+            if self._camera_next is not None:
+                # The camera only needs the kart AT its chosen cell: cut the leg
+                # there instead of stopping at every cell on the way -- each
+                # extra stop is a Recenter (and a side reference, when due)
+                # that simple-features would not have made.
+                end = min(end, max(self.plan_index + 1, self._camera_next[0]))
+            to = self.plan_path[end]
 
             # Gate AFTER recentring/sweep (they returned above) and the replan,
             # so the operator releases the leg that will really be driven, from
@@ -1850,16 +2578,45 @@ class LiveMazeRunner:
                 self._waiting_to_step = True
                 self.status = f"[PASSO] em {frm} -- aperte ENTER para ir a {to}"
                 return
+            # Every turn and every leg start gets a sonar measurement: the
+            # leg's turn is made here, measured, and the leg starts after.
+            reverse = self._reverse_leg(end, wth)
+            if self._start_line_fit(frm, to, reverse, wx, wy, wth):
+                return
+            if self._start_preleg(frm, to, reverse, wx, wy, wth):
+                return
             self._waiting_to_step = False
             self._step_released = False
 
+            straight = self._straight_leg(frm, to, reverse, wth)
+            if straight and end != self.plan_index + 1:
+                end = self.plan_index + 1          # one cell: re-check at the next
+                to = self.plan_path[end]
+
             target_world, odom_target = self._leg_target(to)
+            self._sonar_fresh = False
+            self._preleg_for = None
+            self._line_fit_for = None
+            self._leg_t0 = time.monotonic()
             self.leg = Leg(frm, to, wth, self.cell_length,
                            self.turn_speed, self.drive_speed,
                            target_world=target_world,
-                           odom_target=odom_target)
+                           odom_target=odom_target,
+                           reverse=reverse,
+                           straight=straight)
+            if straight:
+                print(f"[INFO] {frm} -> {to} RETO (TURNING_IS_UNSAFE: "
+                      f"{self._unsafe_text()}) -- sem goto, sem giro")
+            if reverse:
+                print(f"[INFO] {frm} -> {to} de re (a proxima perna vira 90 deg)")
+            vlog("perna", f"{frm} -> {to} ({self.leg.n_cells} celula(s), limite "
+                          f"{self._leg_max_cells}) crenca {fmt_pose(wx, wy, wth)}; "
+                          f"fase inicial {self.leg.phase}, giro {self.leg._turn_delta:+.1f} deg, "
+                          f"alvo {None if target_world is None else tuple(round(v, 3) for v in target_world)}"
+                          f"{' DE RE' if reverse else ''}{' RETO' if straight else ''}")
 
-            self.status = f"{frm} -> {to}"
+            self.status = (f"{frm} -> {to}" + (" (de re)" if reverse else "")
+                           + (" (reto: TURNING_IS_UNSAFE)" if straight else ""))
             if self._on_bfs_fallback:
                 self.status += "   [BFS: o RL entrou em loop]"
 
@@ -1868,6 +2625,19 @@ class LiveMazeRunner:
         outcome = self.leg.poll(self.link, drive_tel, wx, wy)
         if outcome == "pending":
             return
+        # Reversed or not, it is the last leg now: never two reverse in a row.
+        self._last_leg_reversed = self.leg.reverse
+        seen = self.leg._seen_active
+        vlog("perna", f"{self.leg.from_cell} -> {self.leg.to_cell}: {outcome}, faltou "
+                      f"{(self.leg.shortfall or 0.0) * 100:.1f} cm, goal_active visto={seen}, "
+                      f"{time.monotonic() - getattr(self, '_leg_t0', time.monotonic()):.1f} s, "
+                      f"crenca {fmt_pose(wx, wy, wth)}")
+        if outcome == "blocked" and not seen:
+            # Judged without ever seeing the move start: whatever the kart is
+            # doing now was not accounted for. Stop it before replanning.
+            print("[WARN] perna julgada sem ver goal_active -- parando o kart antes de "
+                  "replanejar")
+            self.link.halt()
         
         if outcome == "arrived":
             self._advance_plan(self.leg.n_cells)
@@ -1914,7 +2684,7 @@ class LiveMazeRunner:
     def hud_lines(self):
         video_line = (f"video: {self.camera.video_status()}   "
                       f"cam pan={self.camera.pan_pct}% tilt={self.camera.tilt_pct}%   "
-                      f"(arrows=cam, C=centraliza)", 14, styles.HUDColors.text_dim)
+                      f"(arrows=cam, C=centraliza, P=politica RL)", 14, styles.HUDColors.text_dim)
         if self.phase == "setup":
             return [
                 (self.status, 18, styles.HUDColors.text),
@@ -1952,6 +2722,10 @@ class LiveMazeRunner:
         # holds off.
         if self.recenter is not None:
             fix_line = f"recentrando: {self.recenter.status}"
+        elif self.side_sonar is not None:
+            fix_line = f"sonares: {self.side_sonar.status}"
+        elif self.line_fit is not None:
+            fix_line = f"reta dos sonares: {self.line_fit.status}"
         elif self.sweep is not None:
             fix_line = f"varredura: {self.sweep.status}"
         elif self.side_ref is not None:
@@ -1963,6 +2737,12 @@ class LiveMazeRunner:
             fix_line = f"varredura ({self.sweeps_done}x): {self.last_sweep_summary}"
         else:
             fix_line = self.range_fix.status_line()
+        if self.line_fit is None and self.last_line_fit_summary:
+            fix_line += (f"   |  reta dos sonares ({self.line_fits_done}x): "
+                         f"{self.last_line_fit_summary}")
+        if self.side_sonar is None and self.last_side_sonar_summary:
+            fix_line += (f"   |  sonares ({self.side_sonar_done}x): "
+                         f"{self.last_side_sonar_summary}")
         if self._last_slip.get("slipping"):
             fix_line += (f"   |  DERRAPANDO "
                          f"(res {self._last_slip.get('residual_dps', 0):+.0f} deg/s)")
@@ -1980,11 +2760,16 @@ class LiveMazeRunner:
         if self.camera_calib is not None:
             if self.camera_fix is not None:
                 cam = f"camera: {self.camera_fix.status}"
+            elif self.safety_check is not None:
+                cam = f"camera, checagem: {self.safety_check.status}"
             elif self.center_move is not None:
                 cam = f"camera, centralizando: {self.center_move.status}"
             else:
                 cam = (f"camera ({self.camera_fixes_done}x): "
                        f"{self.last_camera_summary or 'aguardando a primeira medida'}")
+                if self.last_safety_summary:
+                    cam += (f"  |  checagem ({self.safety_triggers}/{self.safety_checks_done} "
+                            f"fora): {self.last_safety_summary}")
             lines.append((cam, 14, styles.HUDColors.text_dim))
         lines.append((third, 16, styles.HUDColors.panel_line))
         return lines
@@ -1998,6 +2783,9 @@ class LiveMazeRunner:
             self.view.render_cells(self.plan_path, styles.HUDColors.path_cell)
         if self.visited:
             self.view.render_cells(self.visited, styles.HUDColors.trail_cell, 0.25)
+
+        if self.show_policy:
+            self._render_policy()
 
         if self.phase == "setup" and self.plan_path:
             px, py = self.view.center_f(*self.plan_path[0])
@@ -2020,11 +2808,62 @@ class LiveMazeRunner:
         
         pr.end_drawing()
 
+    # ---- policy overlay (P) ----------------------------------------------
+    def toggle_policy(self) -> bool:
+        """P: shows/hides the RL agent's greedy action in every cell. Only an
+        RLSolver has a policy; with BFS it stays off."""
+        if not hasattr(self.solver, "policy_field"):
+            print("[INFO] politica (P): so com --rl")
+            return False
+        self.show_policy = not self.show_policy
+        print(f"[INFO] politica {'ligada' if self.show_policy else 'desligada'}")
+        return self.show_policy
+
+    def _policy_kart(self):
+        """(cell, direction it entered with) of the kart, for the L arrows."""
+        if self.phase == "live" and self.last_world_pose is not None:
+            wx, wy, wth = self.last_world_pose
+            cell = self._nearest_cell(wx, wy)
+            d_in = came_from(self.visited, cell)
+            if d_in is None:
+                d_in = heading_dir(world_theta_to_grid_heading(wth))
+            return cell, d_in
+        cell = self.plan_path[0] if self.plan_path else self.start_cell
+        return cell, heading_dir(self._preview_heading)
+
+    def _render_policy(self):
+        try:
+            field = self.solver.policy_field(self.view, self.goal_cell)
+        except Exception as e:                      # noqa: BLE001
+            print(f"[RL][ERROR] politica: {e} -- desligada")
+            self.show_policy = False
+            return
+        if not field:
+            return
+        kart_cell, kart_in = self._policy_kart()
+        incoming = incoming_dirs(field, kart_cell, kart_in)
+        side = float(self.view.cell)
+        shapes = {}
+        color = styles.HUDColors.policy_arrow
+        for cell, d_out in field.items():
+            d_in = incoming.get(cell)
+            key = (d_out, d_in)
+            tris = shapes.get(key)
+            if tris is None:
+                tris = shapes[key] = arrow_shape(d_out, d_in, side)
+            cx, cy = self.view.center_f(*cell)
+            for a, b, c in tris:
+                pr.draw_triangle(pr.Vector2(cx + a[0], cy + a[1]),
+                                 pr.Vector2(cx + b[0], cy + b[1]),
+                                 pr.Vector2(cx + c[0], cy + c[1]), color)
+
     def stop(self):
         if (self.camera_stream is not None
                 and self.camera_stream is not getattr(self.camera, "_stream", None)):
             self.camera_stream.stop()
         self.camera.stop()
+        if getattr(self, "sonar_service", None) is not None:
+            self.sonar_service.stop()
         if self.link is not None:
             self.link.stop()
         if self.arrival_log is not None and self.arrival_log.rows:

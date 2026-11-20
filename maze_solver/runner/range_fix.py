@@ -135,8 +135,18 @@ def is_trusted_reading(dist_cm) -> bool:
 
 def predict_range(view, origin, cell_length: float,
                   wx: float, wy: float, wth: float,
-                  max_range_m: float) -> Tuple[Optional[float], Optional[tuple]]:
+                  max_range_m: float,
+                  sensor_offset_m: Optional[float] = None,
+                  border_is_wall: bool = False,
+                  ) -> Tuple[Optional[float], Optional[tuple]]:
     """Distance from the SENSOR to the first original maze wall along `wth`.
+
+    `sensor_offset_m` is how far the sensor face sits from the tracked centre
+    along `wth`: SENSOR_FORWARD_OFFSET_M (the default) for the front sonar,
+    SIDE_SONAR_OFFSET_M for a side one with `wth` its beam heading.
+    `border_is_wall` makes the map's edge a wall (SONAR_BORDER_IS_WALL: the
+    real arena is walled there); otherwise leaving the map is "nothing to
+    measure to".
 
     Returns ``(metres, cell)``, or ``(None, None)`` when no wall is reached
     inside `max_range_m` -- which is a real answer, not a failure: it means the
@@ -151,8 +161,10 @@ def predict_range(view, origin, cell_length: float,
     # The reading is measured from the sensor face, which sits ahead of the
     # tracked center -- so the ray starts there too, or every predicted range
     # comes out one sensor-offset too long.
-    sx = wx + math.cos(wth) * SENSOR_FORWARD_OFFSET_M
-    sy = wy + math.sin(wth) * SENSOR_FORWARD_OFFSET_M
+    if sensor_offset_m is None:
+        sensor_offset_m = SENSOR_FORWARD_OFFSET_M
+    sx = wx + math.cos(wth) * sensor_offset_m
+    sy = wy + math.sin(wth) * sensor_offset_m
 
     cx, cy = math.cos(wth), math.sin(wth)
     # A quarter cell keeps the march from stepping over a one-cell-thick wall
@@ -165,7 +177,10 @@ def predict_range(view, origin, cell_length: float,
         rf, cf = cop.world_to_cell(origin, cell_length, sx + cx * t, sy + cy * t)
         cell = (round(rf), round(cf))
         if not view.in_bounds(cell):
-            return None, None            # left the map: nothing to measure to
+            if not border_is_wall:
+                return None, None        # left the map: nothing to measure to
+            return _refine_hit(view, origin, cell_length, sx, sy, cx, cy,
+                               t, step, border_is_wall=True), cell
         if view.is_original_wall(cell):
             # Refine to the actual face of that wall cell instead of reporting
             # the sample position, which is quantised to `step` and biases every
@@ -176,7 +191,7 @@ def predict_range(view, origin, cell_length: float,
 
 
 def _refine_hit(view, origin, cell_length, sx, sy, cx, cy,
-                t_hit: float, step: float) -> float:
+                t_hit: float, step: float, border_is_wall: bool = False) -> float:
     """Bisect between the last clear sample and the first blocked one, so the
     returned range is the wall's face rather than a quantised step boundary."""
     lo, hi = max(0.0, t_hit - step), t_hit
@@ -185,7 +200,8 @@ def _refine_hit(view, origin, cell_length, sx, sy, cx, cy,
         rf, cf = cop.world_to_cell(origin, cell_length, sx + cx * mid,
                                    sy + cy * mid)
         cell = (round(rf), round(cf))
-        if view.in_bounds(cell) and view.is_original_wall(cell):
+        inside = view.in_bounds(cell)
+        if (inside and view.is_original_wall(cell)) or (border_is_wall and not inside):
             hi = mid
         else:
             lo = mid

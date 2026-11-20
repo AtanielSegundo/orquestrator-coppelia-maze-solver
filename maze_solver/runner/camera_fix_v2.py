@@ -8,8 +8,9 @@ One iteration
                 -> processing -> accepted | step -> [turn -> settle] -> next iteration
 
 The views are the pan x tilt head positions of runner/camera_setup.v2_views,
-always in the same order -- centre up, centre down, right up, right down, left
-up, left down -- starting from the home pan at the held tilt, so each servo
+always in the same order -- centre straight, centre up, centre down, right
+up, right down, left up, left down -- starting from the pose the head holds between
+fixes (camera_setup.hold_percents), so each servo
 reaches each position from the same side every time, as `extrinsics` did.
 
 The worker thread turns each view's frames into a wallness field as they
@@ -24,11 +25,19 @@ The step
   tracks the turn, so without the re-anchor the turn would only move the
   belief error into the kart's real heading.
 * The longitudinal offset only moves the belief (`on_step`, same call).
-* Lateral is estimated (it would otherwise leak into yaw) but never applied:
-  that is the closest obstacle reference's axis.
+* Lateral (CAMERA_V2_APPLY_LAT) moves the belief too (`on_step`, same call),
+  and the turn then aims the kart at a point of the centre line
+  CAMERA_V2_STEER_LOOKAHEAD_M ahead instead of along the axis: 8 cm off is
+  ~10 deg toward the centre. The belief knows that heading, so the next
+  leg's goto (turn -> drive -> turn, toward the corrected cell centre) keeps
+  it.
 An axis whose standard deviation is too large is not stepped. Steps are
-gain x estimate, clamped per iteration. Then the next iteration measures the
-result, until both readings are under CAMERA_V2_ACCEPT_* (accepted) or
+gain x estimate (CAMERA_V2_OVERSHOOT: 1.0 since 2026-11-12, no extrapolation).
+Only SMALL readings are applied at all (CAMERA_V2_MAX_APPLY_*, the original
+fix's CAMERA_FIX_SMALL_*), and only from a fit within CAMERA_V2_MAX_RMS_PX
+and the strict CAMERA_V2_MAX_STD_* gates. Then the next iteration measures the
+result, until both readings are under CAMERA_V2_ACCEPT_* (accepted -- that
+last reading is still applied, CAMERA_V2_APPLY_WHEN_ACCEPTED) or
 CAMERA_V2_MAX_ITERATIONS have run. A yaw reading that GROWS after a step stops
 the loop ("divergiu"): a wrong sign or a wrong match would only be amplified.
 
@@ -55,28 +64,56 @@ import numpy as np
 
 from camera_link.floor_segmenter import FLOOR_LABEL, WALL_LABEL, FloorSegmenter
 from camera_link.pinhole_view import PinholeView
-from runner.camera_setup import v2_views
+from runner.camera_setup import hold_percents, v2_views
 from runner.closest_obstacle import snap_to_axis
-from runner.constants import (
-    CAMERA_FIX_FRAME_LATENCY_S, CAMERA_FIX_FRAMES_PER_VIEW,
-    CAMERA_FIX_KART_MOVED_DEG, CAMERA_FIX_KART_MOVED_M, CAMERA_FIX_KART_SETTLE_S,
-    CAMERA_FIX_SERVO_ACK_TIMEOUT_S, CAMERA_FIX_SERVO_SETTLE_S,
-    CAMERA_FIX_VIEW_TIMEOUT_S, CAMERA_SEG_L_WEIGHT, CAMERA_SEG_LABEL_MARGIN_PX,
-    CAMERA_SEG_MIN_ACCURACY, CAMERA_SEG_MIN_PIXELS, CAMERA_SEG_REFINE_ITERS,
-    CAMERA_V2_ACCEPT_LONG_M, CAMERA_V2_ACCEPT_YAW_DEG, CAMERA_V2_DIVERGE_DEG,
-    CAMERA_V2_LAT_PRIOR_M, CAMERA_V2_LONG_GAIN, CAMERA_V2_LONG_PRIOR_M,
-    CAMERA_V2_MAX_ITERATIONS, CAMERA_V2_MAX_LONG_STEP_M, CAMERA_V2_MAX_STD_LONG_M,
-    CAMERA_V2_MAX_STD_YAW_DEG, CAMERA_V2_MAX_YAW_STEP_DEG, CAMERA_V2_MIN_TURN_DEG,
-    CAMERA_V2_COARSE_YAW_DEG, CAMERA_V2_COARSE_YAW_STEP_DEG,
-    CAMERA_V2_PAN_NUISANCE_SIGMA_DEG, CAMERA_V2_PITCH_NUISANCE_SIGMA_DEG,
-    CAMERA_V2_SEG_COMPONENTS, CAMERA_V2_SPLIT_PAN,
-    CAMERA_V2_YAW_GAIN, CAMERA_V2_YAW_PRIOR_DEG, CAMERA_V2_YAW_SIGN,
-    SWEEP_SETTLE_S, SWEEP_START_GRACE_S,
-)
+from runner.constants import SWEEP_SETTLE_S, SWEEP_START_GRACE_S
+from runner.camera_fix_constants import (CAMERA_FIX_FRAME_LATENCY_S,
+                                         CAMERA_FIX_FRAMES_PER_VIEW,
+                                         CAMERA_FIX_KART_MOVED_DEG,
+                                         CAMERA_FIX_KART_MOVED_M,
+                                         CAMERA_FIX_KART_SETTLE_S,
+                                         CAMERA_FIX_SERVO_ACK_TIMEOUT_S,
+                                         CAMERA_FIX_SERVO_SETTLE_S,
+                                         CAMERA_FIX_VIEW_TIMEOUT_S, CAMERA_SEG_L_WEIGHT,
+                                         CAMERA_SEG_LABEL_MARGIN_PX,
+                                         CAMERA_SEG_MIN_ACCURACY, CAMERA_SEG_MIN_PIXELS,
+                                         CAMERA_SEG_REFINE_ITERS,
+                                         CAMERA_V2_ACCEPT_LONG_M,
+                                         CAMERA_V2_ACCEPT_YAW_DEG,
+                                         CAMERA_V2_APPLY_WHEN_ACCEPTED,
+                                         CAMERA_V2_DIVERGE_DEG, CAMERA_V2_LAT_PRIOR_M,
+                                         CAMERA_V2_LONG_GAIN, CAMERA_V2_LONG_PRIOR_M,
+                                         CAMERA_V2_MAX_ITERATIONS,
+                                         CAMERA_V2_MAX_LONG_STEP_M,
+                                         CAMERA_V2_MAX_STD_LONG_M,
+                                         CAMERA_V2_MAX_STD_YAW_DEG,
+                                         CAMERA_V2_MAX_YAW_STEP_DEG,
+                                         CAMERA_V2_MIN_TURN_DEG,
+                                         CAMERA_V2_ACCEPT_LAT_M, CAMERA_V2_APPLY_LAT,
+                                         CAMERA_V2_LAT_GAIN, CAMERA_V2_MAX_LAT_STEP_M,
+                                         CAMERA_V2_MAX_STD_LAT_M, CAMERA_V2_MAX_STEER_DEG,
+                                         CAMERA_V2_STEER_LOOKAHEAD_M,
+                                         CAMERA_V2_COARSE_LAT_M,
+                                         CAMERA_V2_COARSE_LONG_M,
+                                         CAMERA_V2_COARSE_XY_STEP_M,
+                                         CAMERA_V2_COARSE_YAW_DEG,
+                                         CAMERA_V2_COARSE_YAW_STEP_DEG,
+                                         CAMERA_V2_PAN_NUISANCE_SIGMA_DEG,
+                                         CAMERA_V2_PITCH_NUISANCE_SIGMA_DEG,
+                                         CAMERA_V2_SEG_COMPONENTS, CAMERA_V2_SPLIT_PAN,
+                                         CAMERA_V2_YAW_GAIN, CAMERA_V2_YAW_PRIOR_DEG,
+                                         CAMERA_V2_YAW_SIGN,
+                                         CAMERA_V2_MAX_CAPTURE_OFF_AXIS_DEG,
+                                         CAMERA_V2_MAX_APPLY_LAT_M,
+                                         CAMERA_V2_MAX_APPLY_LONG_M,
+                                         CAMERA_V2_MAX_APPLY_YAW_DEG,
+                                         CAMERA_V2_MAX_RMS_PX)
 from runner.edge_match import (EdgeFit, GroupStat, RealView, ViewSpec, describe_groups,
                                sim_edges, solve_edges, wall_field)
 from runner.reference_renderer import WALL, render_labels, upsample_labels
 from runner.wall_world import WallWorld
+from runner.move_start import issue_stamp, still_starting
+from runner.decision_log import pose as fmt_pose, vlog
 
 from shadow.compose import compose
 from shadow.inverse import inverse
@@ -216,6 +253,11 @@ def _finish_measure(calib, view, prepared, segmenter, model, band, invalid, img0
     return RealView(view_spec(view), wall_field(mask), valid, model.accuracy), "", img0
 
 
+def _symmetric(half: float, step: float) -> np.ndarray:
+    n = int(round(half / step))
+    return np.arange(-n, n + 1) * step
+
+
 class PoseParams:
     """x = (yaw rad, long m, lat m, common pitch nuisance rad, pan nuisance rad
     per side pan) in the frame of the heading frozen at capture -> (pinhole,
@@ -255,6 +297,10 @@ class PoseParams:
         self.coarse = (0, np.radians(np.arange(-CAMERA_V2_COARSE_YAW_DEG,
                                                CAMERA_V2_COARSE_YAW_DEG + 1e-9,
                                                CAMERA_V2_COARSE_YAW_STEP_DEG)))
+        # The joint start search (edge_match.projected_grid): yaw x long x lat.
+        self.grid = [self.coarse,
+                     (1, _symmetric(CAMERA_V2_COARSE_LONG_M, CAMERA_V2_COARSE_XY_STEP_M)),
+                     (2, _symmetric(CAMERA_V2_COARSE_LAT_M, CAMERA_V2_COARSE_XY_STEP_M))]
 
     def pose(self, x) -> Tuple[float, float, float]:
         x0, y0, th0 = self.capture
@@ -285,7 +331,7 @@ class PoseParams:
 class V2Iteration(NamedTuple):
     yaw: float                       # rad, true - believed heading
     long: float                      # m, along the capture heading
-    lat: float                       # m, + = left (not applied)
+    lat: float                       # m, + = left
     std: Tuple[float, float, float]
     etas: Dict[str, float]           # rad
     n_points: int
@@ -296,14 +342,20 @@ class V2Iteration(NamedTuple):
     step_yaw: float
     turned_deg: float
     note: str
+    step_lat: float = 0.0
+    steer_deg: float = 0.0           # heading aimed at, off the axis
 
     def describe(self) -> str:
         return (f"yaw {math.degrees(self.yaw):+.2f}+-{math.degrees(self.std[0]):.2f} deg, "
                 f"long {self.long * 100:+.1f}+-{self.std[1] * 100:.1f} cm, "
                 f"lat {self.lat * 100:+.1f} cm ({self.n_points} pts, rms {self.rms_px:.1f} px)"
                 + (f" -> passo yaw {math.degrees(self.step_yaw):+.2f} deg, "
-                   f"long {self.step_long * 100:+.1f} cm, girou {self.turned_deg:+.1f} deg"
-                   if (self.step_yaw or self.step_long or self.turned_deg) else "")
+                   f"long {self.step_long * 100:+.1f} cm, lat {self.step_lat * 100:+.1f} cm, "
+                   f"girou {self.turned_deg:+.1f} deg"
+                   + (f" (mira {self.steer_deg:+.1f} deg do eixo)"
+                      if abs(self.steer_deg) >= 0.5 else "")
+                   if (self.step_yaw or self.step_long or self.step_lat or self.turned_deg)
+                   else "")
                 + (f" [{self.note}]" if self.note else ""))
 
 
@@ -316,13 +368,15 @@ class CameraV2Result(NamedTuple):
     turned_deg: float
     duration_s: float
     debug_paths: Tuple[str, ...]
+    applied_lat: float = 0.0
 
     def summary(self) -> str:
         head = (f"{self.outcome}" + (f" ({self.reason})" if self.reason else "")
                 + f", {len(self.iterations)} medida(s)")
-        if self.applied_long or self.applied_yaw or self.turned_deg:
+        if self.applied_long or self.applied_yaw or self.applied_lat or self.turned_deg:
             head += (f": ancora yaw {math.degrees(self.applied_yaw):+.2f} deg / long "
-                     f"{self.applied_long * 100:+.1f} cm, girou {self.turned_deg:+.1f} deg")
+                     f"{self.applied_long * 100:+.1f} cm / lat {self.applied_lat * 100:+.1f} cm, "
+                     f"girou {self.turned_deg:+.1f} deg")
         if self.iterations:
             head += " | ultima: " + self.iterations[-1].describe()
         return head
@@ -339,7 +393,8 @@ def _moved(a, b) -> Tuple[float, float]:
     return d, th
 
 
-OnStep = Callable[[tuple, tuple, float, float], None]
+# on_step(capture_rel, capture_pose, along, yaw, left): re-anchor the belief.
+OnStep = Callable[[tuple, tuple, float, float, float], None]
 
 
 class CameraFixV2:
@@ -373,6 +428,7 @@ class CameraFixV2:
         self.iterations: List[V2Iteration] = []
         self.applied_long = 0.0
         self.applied_yaw = 0.0
+        self.applied_lat = 0.0
         self.turned_deg = 0.0
         self._debug_paths: List[str] = []
         # Last iteration's data, for the bench tools.
@@ -404,9 +460,12 @@ class CameraFixV2:
         self._issued = False
         self._seen_active = False
         self._active_by = 0.0
+        self._start_cts = None
         # What a finished turn leads to: "face" (the turn to the measuring
         # heading), "next" (another measurement), "last" (the end).
         self._after_turn = "next"
+        # How the session ends once the last step's turn is done.
+        self._end = (CORRECTED, "sem mais medidas")
         self._face = face_theta if self.act else None
         if not self.views:
             self._finish(REFUSED, "calibracao sem vistas v2 (tilts/pans)")
@@ -435,7 +494,7 @@ class CameraFixV2:
             return True
 
     def _home(self) -> None:
-        self.head.set_percents(self.calib.pan_home_pct, self.calib.tilt_pct)
+        self.head.set_percents(*hold_percents(self.calib))
 
     # -- poll ------------------------------------------------------------------
     def poll(self, drive_tel: dict, odom_pose, wx: float, wy: float, wth: float) -> str:
@@ -473,7 +532,15 @@ class CameraFixV2:
                 if abs(step - delta) < 1e-9:
                     self._face = None          # this turn gets there
                 return self._turn(step, "face", f"virando {step:+.0f} deg para medir")
+        off = abs(math.degrees(_wrap(wth - snap_to_axis(wth))))
+        if off > CAMERA_V2_MAX_CAPTURE_OFF_AXIS_DEG:
+            # Not measured from here: see CAMERA_V2_MAX_CAPTURE_OFF_AXIS_DEG.
+            return self._finish(CORRECTED if self.iterations else REFUSED,
+                                f"kart a {off:.0f} deg do eixo na captura -- medida "
+                                f"descartada")
         self.capture_pose = (float(wx), float(wy), float(wth))
+        vlog("camera", f"medida {len(self.iterations) + 1}: captura com crenca "
+                       f"{fmt_pose(wx, wy, wth)} ({off:.1f} deg do eixo)")
         self._odom_capture = tuple(odom_pose)
         self.capture_rel = compose(inverse(self.odom_ref), self._odom_capture)
         self._index = 0
@@ -484,7 +551,7 @@ class CameraFixV2:
         self.prepared = {}
         self._worker = threading.Thread(target=self._work, daemon=True, name="CameraFixV2")
         self._worker.start()
-        self._command(self.calib.pan_home_pct, self.calib.tilt_pct)
+        self._command(*hold_percents(self.calib))
         self._phase = "home"
         self.status = f"medida {len(self.iterations) + 1}: camera em casa"
         return "pending"
@@ -568,7 +635,7 @@ class CameraFixV2:
                 self.fit = solve_edges(self.reals, self.world, params.build, params.x0,
                                        params.sigma, params.steps,
                                        obstacles=self.world.obstacles,
-                                       coarse=params.coarse, max_step=params.max_step)
+                                       grid=params.grid, max_step=params.max_step)
         except Exception as exc:                                # noqa: BLE001
             self._worker_error = f"falha no ajuste: {type(exc).__name__}: {exc}"
         finally:
@@ -599,18 +666,41 @@ class CameraFixV2:
         etas["pitch"] = float(fit.x[3])
         yaw_ok = std[0] <= math.radians(CAMERA_V2_MAX_STD_YAW_DEG)
         long_ok = std[1] <= CAMERA_V2_MAX_STD_LONG_M
+        lat_ok = CAMERA_V2_APPLY_LAT and std[2] <= CAMERA_V2_MAX_STD_LAT_M
         notes = []
         if not yaw_ok:
             notes.append("yaw nao observavel")
         if not long_ok:
             notes.append("long nao observavel")
+        if CAMERA_V2_APPLY_LAT and not lat_ok:
+            notes.append("lat nao observavel")
+        if fit.rms_px > CAMERA_V2_MAX_RMS_PX:
+            notes.append(f"rms {fit.rms_px:.1f} px > {CAMERA_V2_MAX_RMS_PX:.1f}")
+            yaw_ok = long_ok = lat_ok = False
+        # Small corrections only: a big reading is the sonars' job.
+        for axis, ok, value, limit, unit, scale in (
+                ("yaw", yaw_ok, math.degrees(psi), CAMERA_V2_MAX_APPLY_YAW_DEG, "deg", 1.0),
+                ("long", long_ok, a, CAMERA_V2_MAX_APPLY_LONG_M, "cm", 100.0),
+                ("lat", lat_ok, b, CAMERA_V2_MAX_APPLY_LAT_M, "cm", 100.0)):
+            if ok and abs(value) > limit:
+                notes.append(f"{axis} {value * scale:+.1f} {unit} grande demais "
+                             f"(max {limit * scale:.1f}): fica para os sonares")
+                if axis == "yaw":
+                    yaw_ok = False
+                elif axis == "long":
+                    long_ok = False
+                else:
+                    lat_ok = False
         psi_use = psi if yaw_ok else 0.0
         a_use = a if long_ok else 0.0
+        b_use = b if lat_ok else 0.0
 
-        def record(step_long=0.0, step_yaw=0.0, turned=0.0, note=""):
+        def record(step_long=0.0, step_yaw=0.0, turned=0.0, note="", step_lat=0.0,
+                   steer=0.0):
             it = V2Iteration(psi, a, b, std, etas, fit.n_points, fit.groups, fit.dropped,
                              fit.rms_px, step_long, step_yaw, turned,
-                             "; ".join([n for n in notes + [note] if n]))
+                             "; ".join([n for n in notes + [note] if n]),
+                             step_lat=step_lat, steer_deg=steer)
             self.iterations.append(it)
             return it
 
@@ -624,31 +714,61 @@ class CameraFixV2:
         if not self.act:
             record()
             return self._finish(MEASURED, "")
-        if (abs(psi_use) < math.radians(CAMERA_V2_ACCEPT_YAW_DEG)
-                and abs(a_use) < CAMERA_V2_ACCEPT_LONG_M):
+        if not (yaw_ok or long_ok or lat_ok):
+            # Nothing passes the gates: nothing is applied, and nothing is
+            # "accepted" either -- the camera simply did not measure here.
+            record(note="nada aplicavel")
+            vlog("camera", f"medida {len(self.iterations)}: nada passa nos portoes "
+                           f"({'; '.join(notes)})")
+            return self._finish(CORRECTED if (self.applied_yaw or self.applied_long
+                                              or self.applied_lat or self.turned_deg)
+                                else REFUSED, "nada aplicavel: " + "; ".join(notes))
+        accepted = (abs(psi_use) < math.radians(CAMERA_V2_ACCEPT_YAW_DEG)
+                    and abs(a_use) < CAMERA_V2_ACCEPT_LONG_M
+                    and abs(b_use) < CAMERA_V2_ACCEPT_LAT_M)
+        if accepted and not CAMERA_V2_APPLY_WHEN_ACCEPTED:
             record()
             return self._finish(ACCEPTED, "")
 
         step_yaw = CAMERA_V2_YAW_SIGN * _clamp(CAMERA_V2_YAW_GAIN * psi_use,
                                                math.radians(CAMERA_V2_MAX_YAW_STEP_DEG))
         step_long = _clamp(CAMERA_V2_LONG_GAIN * a_use, CAMERA_V2_MAX_LONG_STEP_M)
-        if self.on_step is not None and (step_yaw or step_long):
-            self.on_step(self.capture_rel, self.capture_pose, step_long, step_yaw)
+        step_lat = _clamp(CAMERA_V2_LAT_GAIN * b_use, CAMERA_V2_MAX_LAT_STEP_M)
+        if self.on_step is not None and (step_yaw or step_long or step_lat):
+            self.on_step(self.capture_rel, self.capture_pose, step_long, step_yaw, step_lat)
         self.applied_yaw += step_yaw
         self.applied_long += step_long
-        # Back onto the grid axis, from the belief as it now stands.
+        self.applied_lat += step_lat
+        # Back onto the grid axis -- or, off the centre line, toward a point of
+        # it ahead -- from the belief as it now stands. The offset is all the
+        # lateral this session moved the belief by: the kart arrived at what
+        # it believed was the centre line.
         th_now = self.capture_pose[2] + step_yaw
-        turn = math.degrees(_wrap(snap_to_axis(th_now) - th_now))
-        last = len(self.iterations) + 1 >= self.max_iterations
+        steer = 0.0
+        if CAMERA_V2_APPLY_LAT and self.applied_lat:
+            steer = _clamp(-math.degrees(math.atan2(self.applied_lat,
+                                                    CAMERA_V2_STEER_LOOKAHEAD_M)),
+                           CAMERA_V2_MAX_STEER_DEG)
+        turn = math.degrees(_wrap(snap_to_axis(th_now) + math.radians(steer) - th_now))
+        # Accepted: this step is the last one, no measurement after it.
+        last = accepted or len(self.iterations) + 1 >= self.max_iterations
+        self._end = (ACCEPTED, "") if accepted else (CORRECTED, "sem mais medidas")
         if abs(turn) < CAMERA_V2_MIN_TURN_DEG:
             turn = 0.0
-        record(step_long, step_yaw, turn)
+        record(step_long, step_yaw, turn, step_lat=step_lat, steer=steer)
+        vlog("camera", f"medida {len(self.iterations)}: leu yaw {math.degrees(psi):+.2f} "
+                       f"long {a * 100:+.1f} lat {b * 100:+.1f} cm -> passo yaw "
+                       f"{math.degrees(step_yaw):+.2f} long {step_long * 100:+.1f} lat "
+                       f"{step_lat * 100:+.1f}; rumo depois {math.degrees(th_now):+.1f}, "
+                       f"giro {turn:+.1f} (mira {steer:+.1f}){' ultimo' if last else ''}")
         if turn:
             self.turned_deg += turn
+            where = (f"para {steer:+.1f} deg do eixo, rumo ao centro" if abs(steer) >= 0.5
+                     else "para o eixo")
             return self._turn(turn, "last" if last else "next",
-                              f"girando {turn:+.1f} deg para o eixo")
+                              f"girando {turn:+.1f} deg {where}")
         if last:
-            return self._finish(CORRECTED, "sem mais medidas")
+            return self._finish(*self._end)
         return self._next_iteration()
 
     def _turn(self, delta_deg: float, then: str, status: str) -> str:
@@ -656,6 +776,7 @@ class CameraFixV2:
         self._issued = True
         self._seen_active = False
         self._active_by = self._clock() + SWEEP_START_GRACE_S
+        self._start_cts = issue_stamp(self.link)
         self._phase = "turning"
         self._after_turn = then
         self.status = status
@@ -664,12 +785,14 @@ class CameraFixV2:
     def _do_turning(self, drive_tel) -> str:
         if drive_tel.get("goal_active"):
             self._seen_active = True
-        if not self._seen_active and self._clock() < self._active_by:
+        if not self._seen_active and still_starting(drive_tel, self._clock(), self._active_by, self._start_cts):
             return "pending"
         if drive_tel.get("goal_active"):
             return "pending"
+        vlog("camera", f"giro ({self._after_turn}) terminou, goal_active visto="
+                       f"{self._seen_active}")
         if self._after_turn == "last":
-            return self._finish(CORRECTED, "sem mais medidas")
+            return self._finish(*self._end)
         if self._after_turn == "face":
             # Back to settling; the settle phase checks the heading again
             # (a turn over 90 deg is issued in two).
@@ -698,7 +821,8 @@ class CameraFixV2:
         self._home()
         self.result = CameraV2Result(outcome, reason, tuple(self.iterations),
                                      self.applied_long, self.applied_yaw, self.turned_deg,
-                                     self._clock() - self._t0, tuple(self._debug_paths))
+                                     self._clock() - self._t0, tuple(self._debug_paths),
+                                     applied_lat=self.applied_lat)
         self.status = self.result.summary()
         self._phase = "done"
         return "done"

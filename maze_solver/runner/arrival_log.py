@@ -30,7 +30,13 @@ FIELDS = [
     "cam_escalated", "moved", "move_mode", "move_blocked",
     "verify_outcome", "verify_lat_cm", "verify_yaw_deg",
     "recenter_first_cm", "recenter_last_cm", "recenter_moves",
-    "big_used", "big_shift_cm", "duration_s",
+    "big_used", "big_shift_cm",
+    "side_ok", "side_used", "side_shift_cm", "side_summary",
+    "cam_shift_cm", "cam_sonar_undo_pct", "cam_sonar_check",
+    "lf_heading_deg", "lf_lat_cm", "lf_long_cm", "lf_summary",
+    "safety_outcome", "safety_reason", "safety_fit_px", "safety_matched_pct",
+    "safety_yaw_deg", "safety_long_cm", "safety_lat_cm", "safety_duration_s",
+    "duration_s",
 ]
 
 
@@ -72,11 +78,15 @@ class ArrivalLog:
         refused = sum(1 for r in cam if r["cam_outcome"] == "recusado")
         escalated = sum(1 for r in self.rows if r.get("cam_escalated") == "1")
         big = sum(1 for r in self.rows if r.get("big_used"))
+        checks = [r for r in self.rows if r.get("safety_outcome")]
+        out_of_margin = sum(1 for r in checks if r["safety_outcome"] == "fora")
         if not self.rows:
             return "nenhuma chegada registrada"
         out = (f"{len(self.rows)} chegada(s), camera em {len(cam)} "
                f"({refused} recusa(s), {escalated} grande(s) demais), "
                f"correcao grande em {big}")
+        if checks:
+            out += f", checagem em {len(checks)} ({out_of_margin} fora da margem)"
         if errs:
             errs.sort()
             p90 = errs[min(len(errs) - 1, int(round(0.9 * (len(errs) - 1))))]

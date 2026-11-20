@@ -53,18 +53,24 @@ Plain numpy + OpenCV, no I/O: tested on synthetic frames.
 """
 from __future__ import annotations
 
+import itertools
 import math
 from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
 
-from runner.constants import (
-    CAMERA_V2_EDGE_BORDER_PX, CAMERA_V2_EDGE_STEP_PX, CAMERA_V2_GROUP_MAX_RESIDUAL_PX,
-    CAMERA_V2_HUBER_PX, CAMERA_V2_INNER_ITERATIONS, CAMERA_V2_MAX_EDGE_RANGE_M,
-    CAMERA_V2_MIN_POINTS, CAMERA_V2_MIN_POINTS_PER_GROUP, CAMERA_V2_OUTLIER_K,
-    CAMERA_V2_POINT_CORRELATION, CAMERA_V2_SEARCH_PX, CAMERA_V2_SPLIT_PAN,
-)
+from runner.camera_fix_constants import (CAMERA_V2_EDGE_BORDER_PX,
+                                         CAMERA_V2_EDGE_STEP_PX,
+                                         CAMERA_V2_GROUP_MAX_RESIDUAL_PX,
+                                         CAMERA_V2_HUBER_PX, CAMERA_V2_INNER_ITERATIONS,
+                                         CAMERA_V2_MAX_EDGE_RANGE_M,
+                                         CAMERA_V2_MIN_POINTS,
+                                         CAMERA_V2_MIN_POINTS_PER_GROUP,
+                                         CAMERA_V2_OUTLIER_K,
+                                         CAMERA_V2_POINT_CORRELATION,
+                                         CAMERA_V2_COARSE_TRUNC_PX,
+                                         CAMERA_V2_SEARCH_PX, CAMERA_V2_SPLIT_PAN)
 from runner.reference_renderer import WALL, render_labels
 from runner.wall_world import WallWorld
 
@@ -331,6 +337,79 @@ def match_all(reals: Dict[str, RealView], world: WallWorld, views: Views,
     return edges, deltas
 
 
+def _real_edge_distance(real: RealView, border: int = CAMERA_V2_EDGE_BORDER_PX,
+                        guard_px: int = 3):
+    """(distance in px from every pixel to the nearest REAL box boundary,
+    usable mask) of one view."""
+    mask = real.field > 0
+    H, W = mask.shape
+    inner = cv2.erode(mask.astype(np.uint8), np.ones((3, 3), np.uint8),
+                      borderType=cv2.BORDER_REPLICATE).astype(bool)
+    usable = np.zeros((H, W), dtype=bool)
+    usable[border:H - border, border:W - border] = True
+    if real.spec.ignore_bottom_px:
+        usable[max(0, H - 1 - real.spec.ignore_bottom_px - guard_px):, :] = False
+    usable &= real.valid
+    edge = mask & ~inner & usable
+    dist = cv2.distanceTransform((~edge).astype(np.uint8), cv2.DIST_L2, 3)
+    return dist, usable
+
+
+def projected_grid(reals: Dict[str, RealView], world: WallWorld,
+                   build: Callable[[np.ndarray], Views], x0: np.ndarray,
+                   axes: Sequence[Tuple[int, Sequence[float]]],
+                   trunc_px: float = CAMERA_V2_COARSE_TRUNC_PX,
+                   obstacles=None, **edge_kw) -> Tuple[np.ndarray, float]:
+    """(best x, its cost) over the full product of `axes` = [(index,
+    values), ...], the other parameters at x0, WITHOUT rendering: the box
+    edges are rendered once at x0, and for every candidate only their 3-D
+    points are projected and scored by the truncated squared distance to the
+    nearest real boundary (a point leaving the frame or the usable pixels
+    costs the truncation). The point set being fixed, a candidate cannot
+    score well by predicting no edges.
+
+    Why a joint grid: one parameter at a time lands in the wrong basin when
+    two errors look alike. On the real kart (3,6), 2026-11-10, ~8 cm to the
+    left: a yaw-only grid with the lateral at 0 explained the shifted scene
+    as +12..+16 deg of yaw, no edge then lined up and every group was
+    rejected. Occlusion is not re-evaluated per candidate (a coarse search
+    only; the fit after it re-renders every pass)."""
+    x0 = np.asarray(x0, dtype=float)
+    views0 = build(x0)
+    pts = {}
+    for name, real in reals.items():
+        pin, pose = views0[name]
+        e = sim_edges(real.spec, pin, pose, world, valid=real.valid,
+                      obstacles=obstacles, **edge_kw)
+        if len(e.u):
+            pts[name] = (e.X,) + _real_edge_distance(real)
+    if not pts:
+        return x0.copy(), math.inf
+    T2 = float(trunc_px) ** 2
+    idx = [a[0] for a in axes]
+    best = (math.inf, x0.copy())
+    for combo in itertools.product(*[a[1] for a in axes]):
+        x = x0.copy()
+        x[idx] = combo
+        views = build(x)
+        total = 0.0
+        for name, (X, dist, usable) in pts.items():
+            pin, pose = views[name]
+            u, v, z = project(pin, pose, X)
+            H, W = dist.shape
+            ui = np.round(u).astype(int)
+            vi = np.round(v).astype(int)
+            inside = (z > 0) & (ui >= 0) & (ui < W) & (vi >= 0) & (vi < H)
+            d2 = np.full(len(u), T2)
+            ii = np.flatnonzero(inside)
+            ii = ii[usable[vi[ii], ui[ii]]]
+            d2[ii] = np.minimum(dist[vi[ii], ui[ii]] ** 2, T2)
+            total += float(np.mean(d2))
+        if total < best[0]:
+            best = (total, x)
+    return best[1], best[0]
+
+
 def matching_cost(reals: Dict[str, RealView], world: WallWorld, views: Views,
                   search_px: float, trunc_px: float, obstacles=None,
                   real_pts: Optional[Dict[str, tuple]] = None, **edge_kw) -> float:
@@ -377,6 +456,7 @@ def solve_edges(reals: Dict[str, RealView], world: WallWorld,
                 group_max_residual: float = CAMERA_V2_GROUP_MAX_RESIDUAL_PX,
                 coarse: Optional[Tuple[int, Sequence[float]]] = None,
                 coarse_trunc_px: float = 6.0,
+                grid: Optional[Sequence[Tuple[int, Sequence[float]]]] = None,
                 max_step: Optional[Sequence[float]] = None,
                 **edge_kw) -> EdgeFit:
     """Parameters x (prior N(x0, prior_sigma)) that line the simulated edges
@@ -388,12 +468,19 @@ def solve_edges(reals: Dict[str, RealView], world: WallWorld,
     of the first pass, and the nearest real edge can then be the wrong one;
     the grid finds the right basin first.
 
+    `grid` = [(index, values), ...]: the same, jointly over the product of
+    several parameters, by projection only (projected_grid) -- used instead
+    of `coarse` when given.
+
     `max_step` bounds each pass's change per parameter (the whole step is
     scaled down to fit): a trust region, so a pass on bad correspondences
     cannot throw a weakly held parameter across the scene."""
     x0 = np.asarray(x0, dtype=float)
     start = x0.copy()
-    if coarse is not None:
+    if grid:
+        start, _c = projected_grid(reals, world, build, x0, grid,
+                                   obstacles=obstacles, **edge_kw)
+    elif coarse is not None:
         idx, values = coarse
         best = (math.inf, x0[idx])
         for val in values:

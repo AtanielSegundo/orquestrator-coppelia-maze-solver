@@ -33,8 +33,8 @@ from typing import List, NamedTuple, Optional, Tuple
 from shadow import grid_heading_to_world_theta
 from src.solver import heading_between
 
-from runner.constants import (CAMERA_V2_MIN_FRONT_OBSTACLES,
-                              CAMERA_V2_REQUIRE_CORRIDOR)
+from runner.camera_fix_constants import (CAMERA_V2_MIN_FRONT_OBSTACLES,
+                                         CAMERA_V2_REQUIRE_CORRIDOR)
 
 
 class CellQuality(NamedTuple):
@@ -117,13 +117,21 @@ def best_heading(view, cell, headings) -> Tuple[Optional[float], Optional[CellQu
     return max(judged, key=lambda tq: tq[1].rank())
 
 
-def find_camera_cell(view, path, index: int,
-                     max_cells: int) -> Optional[Tuple[int, float]]:
+def find_camera_cell(view, path, index: int, max_cells: int,
+                     straight_only: bool = False) -> Optional[Tuple[int, float]]:
     """First plan index AHEAD of `index` (at most `max_cells` past it) that is a
     good camera cell facing its arrival or departure heading, as (index,
-    heading to face). None when there is none."""
+    heading to face). None when there is none.
+
+    `straight_only` (CAMERA_V2_LOCK_ON_TURN): only cells the kart goes
+    straight through -- it arrives and leaves with the same heading, or the
+    path ends there -- faced along that heading: no turn at the cell."""
     for i in range(index + 1, min(len(path), index + 1 + max_cells)):
-        th, q = best_heading(view, path[i], path_headings(path, i))
+        headings = path_headings(path, i)
+        if straight_only:
+            if i == 0 or len(headings) != 1:
+                continue
+        th, q = best_heading(view, path[i], headings)
         if q is not None and q.ok:
             return i, th
     return None
