@@ -52,6 +52,22 @@ from runner.camera_fix_constants import (CAMERA_FIX_AT_START, CAMERA_FIX_DEBUG_D
                                          CAMERA_V2_LOCK_TURN_DEG,
                                          CAMERA_SAFETY_FORCE_AFTER_CELLS)
 from runner.arrival_log import ArrivalLog, _cm, _deg
+from runner.correction_log import CorrectionLog
+from runner import pose_measure as pm
+from runner.pose_estimator import PoseEstimator
+from runner.error_memory import ErrorMemory
+from runner.motion_fit import fit_leg as motion_fit_leg
+from runner.constants import ADAPTIVE_SENSOR_TRUST, IN_MOTION_SONAR_FIT, SONAR_CONE_MODEL
+from runner.constants import (ERROR_MEMORY_APPLY, ERROR_MEMORY_ENABLED, ERROR_MEMORY_KEY,
+                              ERROR_MEMORY_MIN_APPLY_DEG, ERROR_MEMORY_MIN_APPLY_M)
+from runner.constants import (CORRECTION_LOG_ENABLED, FUSION_BLOCKED_INFLATE_M,
+                              FUSION_CAMERA_SIGMA_M, FUSION_LINE_FIT_SIGMA_DEG,
+                              FUSION_SIGMA_CAMERA_DEG, FUSION_SIGMA_CAMERA_M,
+                              FUSION_SIGMA_FRONT_PER_M, FUSION_SIGMA_LINE_LAT_M,
+                              FUSION_SIGMA_LINE_LONG_M, FUSION_SIGMA_LINE_TH_MIN_DEG,
+                              FUSION_SIGMA_RANGE_FIX_M, FUSION_SIGMA_SWEEP_M,
+                              FUSION_SLIP_INFLATE_M, POSE_FUSION_ADAPTIVE_CADENCE,
+                              POSE_FUSION_ENABLED)
 from runner.arrival_policy import MEASURE, START, VERIFY, plan_after_camera
 from runner.camera_cells import (best_heading, find_camera_cell, heading_deg,
                                  path_headings)
@@ -272,6 +288,14 @@ class LiveMazeRunner:
         # obstacle reference when one was due -- see _continue_arrival.
         self.video_url = video_url
         self.arrival_log = ArrivalLog(_LOG_DIR, enabled=ARRIVAL_LOG_ENABLED)
+        self.correction_log = CorrectionLog(_LOG_DIR, enabled=CORRECTION_LOG_ENABLED)
+        self.pose_estimator = None
+        self.error_memory = (ErrorMemory(os.path.join(_LOG_DIR, "error_memory.json"),
+                                         ERROR_MEMORY_KEY, apply=ERROR_MEMORY_APPLY)
+                             if ERROR_MEMORY_ENABLED else None)
+        if self.error_memory is not None and self.error_memory.loaded:
+            print(f"[INFO] {self.error_memory.describe()}")
+        self._leg_ext = 0.0
         if camera_fix_enabled and CAMERA_FIX_ENABLED:
             self.camera_calib, self.camera_source = load_camera_calibration(camera_calib_path)
             self.camera_geoms = build_view_geometries(self.camera_calib)
@@ -392,6 +416,13 @@ class LiveMazeRunner:
         clearance_warmup()
         self.link.reset_odometry()
         self.odom_ref = None
+        # Uncertainty of the belief (runner/pose_estimator.py): fresh at every
+        # connect, as the anchor is.
+        mem = getattr(self, "error_memory", None)
+        self.pose_estimator = PoseEstimator(
+            adaptive=ADAPTIVE_SENSOR_TRUST and POSE_FUSION_ENABLED,
+            trust=mem.trust if mem is not None else None)
+        self._slip_was = False
         self.mirror = SimMirror(self.sim, self.kart_base, self.motors, TiredWheel(),
                                center_offset_local=cop.KART_CENTER_OFFSET_LOCAL)
         self.phase = "live"
@@ -689,6 +720,16 @@ class LiveMazeRunner:
         # Cached for the HUD, and consulted by both the obstacle scan and the
         # range fix. Empty against a kart whose server predates the detector.
         self._last_slip = drive_tel.get("slip") or {}
+        est = getattr(self, "pose_estimator", None)
+        if est is not None:
+            motion = est.predict((wx, wy, wth), time.monotonic())
+            mem = getattr(self, "error_memory", None)
+            if motion is not None and mem is not None:
+                mem.note_motion(*motion)
+            slipping = bool(self._last_slip.get("slipping"))
+            if slipping and not getattr(self, "_slip_was", False):
+                est.inflate(FUSION_SLIP_INFLATE_M)
+            self._slip_was = slipping
         # Nothing commanded AND the wheels actually stopped: the only state in
         # which a reading is allowed to block a cell (see _scan_obstacle).
         steady = (not drive_tel.get("goal_active")
@@ -1147,6 +1188,7 @@ class LiveMazeRunner:
                                        self.link, wx, wy, wth,
                                        turn_speed=self.turn_speed,
                                        service=getattr(self, "sonar_service", None))
+            self._arm_sonar(self.side_sonar)
             return True
         vlog("chegada", "sonares laterais desligados -> varredura / referencia lateral")
         return self._start_sweep(wx, wy, wth)
@@ -1164,7 +1206,8 @@ class LiveMazeRunner:
         if self._line_fit_for == (frm, to):
             return False
         self._line_fit_for = (frm, to)
-        if self._cells_since_line_fit < MULTI_SENSOR_LINE_FIT_HEADING_CORRECTION_EVERY_N_CELLS:
+        if (self._cells_since_line_fit < MULTI_SENSOR_LINE_FIT_HEADING_CORRECTION_EVERY_N_CELLS
+                and not self._fusion_due("reta")):
             return False
 
         def no(why):
@@ -1262,8 +1305,10 @@ class LiveMazeRunner:
         res = fix.result
         dth = dx = dy = 0.0
         applied = []
+        rows = []
         if res is not None:
             th0 = fix.stops[0].pose[2]
+            rows = self._line_fit_rows(fix, res, th0)
             left = (-math.sin(th0), math.cos(th0))
             fwd = (math.cos(th0), math.sin(th0))
             if res.heading is not None and abs(math.degrees(res.heading)) >= LINE_FIT_MIN_HEADING_DEG:
@@ -1279,11 +1324,13 @@ class LiveMazeRunner:
                 dx += res.longitudinal * fwd[0]
                 dy += res.longitudinal * fwd[1]
                 applied.append(f"longitudinal {res.longitudinal * 100:+.1f} cm")
-        if applied:
+        if applied or rows:
             odom, _wheel = self.link.latest()
             rel = self.mirror.relative(odom, self.odom_ref)
+            dx, dy, dth = self._apply_correction(pm.Measurement(
+                "reta", rows, (dx, dy, dth), rel=rel, base=(wx, wy, wth)), wx, wy, wth)
+        if dx or dy or dth:
             corrected = (wx + dx, wy + dy, wth + dth)
-            self.mirror.reanchor(rel, corrected)
             self.mirror.apply_world_pose(*corrected)
             self.last_world_pose = corrected
             self._update_kart_view(*corrected)
@@ -1352,6 +1399,7 @@ class LiveMazeRunner:
                                    measure_first=measure_first,
                                    purpose=PRE_LEG,
                                    service=getattr(self, "sonar_service", None))
+        self._arm_sonar(self.side_sonar)
         return True
 
     def _tight_turn(self, wx, wy, wth, turn_deg: float):
@@ -1408,11 +1456,14 @@ class LiveMazeRunner:
             self.arrival_log.record(self._sonar_row(fix, {
                 "t": time.strftime("%H:%M:%S"), "kind": PRE_LEG,
                 "cell": f"{cell[0]}_{cell[1]}"}))
-        if fix.anchor_shift is not None:
-            dx, dy = fix.anchor_shift
-            self.mirror.shift_anchor(dx, dy)
+        dx = dy = dth = 0.0
+        if fix.anchor_shift is not None or fix.rows:
+            lx, ly = fix.anchor_shift or (0.0, 0.0)
+            dx, dy, dth = self._apply_correction(pm.Measurement(
+                "sonares", list(fix.rows), (lx, ly, 0.0), note=fix.purpose), wx, wy, wth)
+        if fix.anchor_shift is not None or (dx or dy or dth):
             self._note_big("sonares laterais", math.hypot(dx, dy))
-            wx, wy = wx + dx, wy + dy
+            wx, wy, wth = wx + dx, wy + dy, wth + dth
             self.mirror.apply_world_pose(wx, wy, wth)
             self.last_world_pose = (wx, wy, wth)
             self._update_kart_view(wx, wy, wth)
@@ -1670,7 +1721,11 @@ class LiveMazeRunner:
         # lateral is +left of the heading; the left normal of (c, s) is (-s, c).
         dx = c * along - s * lateral
         dy = s * along + c * lateral
-        self.mirror.shift_anchor(dx, dy)
+        rows = [pm.Row(pm.left(th), lateral, FUSION_SIGMA_SWEEP_M, "lat")]
+        if longitudinal is not None:
+            rows.append(pm.Row(pm.fwd(th), longitudinal, FUSION_SIGMA_SWEEP_M, "long"))
+        dx, dy, _dth = self._apply_correction(pm.Measurement(
+            "varredura", rows, (dx, dy, 0.0)), wx, wy, wth)
         self.sweeps_done += 1
         self._note_big("varredura", abs(lateral))
         gated = "" if longitudinal is not None else " (long nao observavel)"
@@ -1808,11 +1863,14 @@ class LiveMazeRunner:
         self._cells_since_sweep = 0
         self.sweeps_done += 1
         print(f"[INFO] referencia lateral #{self.sweeps_done}: {summary}")
-        if fix.anchor_shift is None:
+        if fix.anchor_shift is None and not fix.rows:
             return
 
-        dx, dy = fix.anchor_shift
-        self.mirror.shift_anchor(dx, dy)
+        lx, ly = fix.anchor_shift or (0.0, 0.0)
+        dx, dy, _dth = self._apply_correction(pm.Measurement(
+            "referencia lateral", list(fix.rows), (lx, ly, 0.0)), wx, wy, wth)
+        if fix.anchor_shift is None and not (dx or dy):
+            return
         self._note_big("referencia lateral", math.hypot(dx, dy))
         # Re-place both views now, as the sweep and the range fix do.
         cx, cy = wx + dx, wy + dy
@@ -1847,15 +1905,26 @@ class LiveMazeRunner:
         correction = self.range_fix.evaluate(
             wx, wy, wth, drive_tel.get("front_distance_cm"),
             slipping=bool(slip.get("slipping")))
-        if correction is None:
+        rf = self.range_fix
+        small = (correction is None and rf.last_residual_m is not None
+                 and rf.rejected_reason == "residual dentro do ruido")
+        if correction is None and not small:
             return
 
         # `correction` is already signed to be ADDED along the heading (moving
         # forward shortens the predicted range, so it comes out as -residual --
-        # see range_fix's module docstring).
-        dx = math.cos(wth) * correction
-        dy = math.sin(wth) * correction
-        self.mirror.shift_anchor(dx, dy)
+        # see range_fix's module docstring). Inside the deadband it is a row
+        # for the estimator only (the error IS small).
+        row = pm.Row(pm.fwd(wth), -rf.last_residual_m,
+                     pm.front_sigma(rf.last_measured_m, FUSION_SIGMA_RANGE_FIX_M,
+                                    FUSION_SIGMA_FRONT_PER_M), "long")
+        legacy = 0.0 if correction is None else correction
+        dx, dy, _dth = self._apply_correction(pm.Measurement(
+            "range-fix", [row], (math.cos(wth) * legacy, math.sin(wth) * legacy, 0.0)),
+            wx, wy, wth)
+        if correction is None and not (dx or dy):
+            return
+        correction = pm.world_to_local(wth, dx, dy)[0]
         print(f"[INFO] range-fix: {correction:+.3f} m "
               f"(previsto {self.range_fix.last_predicted_m:.2f} m, "
               f"medido {self.range_fix.last_measured_m:.2f} m)")
@@ -1868,13 +1937,194 @@ class LiveMazeRunner:
         self.last_world_pose = (cx, cy, wth)
         self._update_kart_view(cx, cy, wth)
 
+    # ---- belief corrections (plan_todo.md steps 0-1) -----------------------
+    def _apply_correction(self, meas, wx, wy, wth):
+        """THE one place the belief's anchor moves. Returns the world
+        (dx, dy, dth) applied: the module's own correction (`meas.legacy`) with
+        POSE_FUSION_ENABLED off -- exactly the old behaviour -- or the
+        estimator's update of `meas.rows` with it on. Either way the estimator
+        sees the rows (shadow when off) and the correction is logged."""
+        est = getattr(self, "pose_estimator", None)
+        upd = est.update(meas) if (est is not None and meas.rows) else None
+        fused = POSE_FUSION_ENABLED and upd is not None
+        dx, dy, dth = upd.delta if fused else meas.legacy
+        if dx or dy or dth:
+            if not dth and meas.rel is None and meas.base is None:
+                self.mirror.shift_anchor(dx, dy)
+            else:
+                rel = meas.rel
+                if rel is None:
+                    odom, _wheel = self.link.latest()
+                    rel = self.mirror.relative(odom, self.odom_ref)
+                bx, by, bth = (meas.base if meas.base is not None
+                               else self.mirror.world_pose_of(rel))
+                self.mirror.reanchor(rel, (bx + dx, by + dy, bth + dth))
+        if est is not None and self.link is not None and self.odom_ref is not None:
+            odom, _wheel = self.link.latest()
+            if odom is not None:
+                est.rebase(self.mirror.world_pose(odom, self.odom_ref))
+        if upd is not None:
+            vlog("fusao", f"{upd.describe()} [{'aplicado' if fused else 'sombra'}; "
+                          f"{est.describe()}]")
+        mem = getattr(self, "error_memory", None)
+        # The memory learns from what was APPLIED: the accepted rows when
+        # fused; the module's rows when it corrected by itself (a shadow-only
+        # measurement, legacy zero, fixed nothing).
+        if mem is not None and meas.rows and (fused or not meas.legacy_is_zero):
+            used = ([r.row for r in upd.rows if r.accepted] if fused
+                    else list(meas.rows))
+            mem.observe(used)
+        log = getattr(self, "correction_log", None)
+        if log is not None:
+            log.record(source=meas.source, cell=self._nearest_cell(wx, wy), heading=wth,
+                       mode="fusao" if fused else "legado", note=meas.note, update=upd,
+                       legacy=meas.legacy, applied=(dx, dy, dth),
+                       travel_m=est.travel_m if est is not None else 0.0,
+                       turned_rad=est.turned_rad if est is not None else 0.0)
+        return dx, dy, dth
+
+    def _in_motion_fit(self, leg, wx, wy, wth):
+        """IN_MOTION_SONAR_FIT: the side sonars recorded while this leg drove,
+        fitted to the walls of the cells it crossed (runner/motion_fit.py).
+        Rows only -- applied when POSE_FUSION_ENABLED. Returns the belief."""
+        svc = getattr(self, "sonar_service", None)
+        t0 = getattr(self, "_leg_t0", None)
+        if svc is None or t0 is None or self.mirror is None or self.odom_ref is None:
+            return wx, wy, wth
+        frames = [(self.mirror.world_pose(f.pose, self.odom_ref), f.values)
+                  for f in svc.frames_since(t0) if f.pose is not None and f.moving]
+        axis = snap_to_axis(leg.target_theta + (math.pi if leg.reverse else 0.0))
+        cells, cur = [leg.from_cell], leg.from_cell
+        dr = (leg.to_cell[0] > cur[0]) - (leg.to_cell[0] < cur[0])
+        dc = (leg.to_cell[1] > cur[1]) - (leg.to_cell[1] < cur[1])
+        while cur != leg.to_cell and len(cells) < 64:
+            cur = (cur[0] + dr, cur[1] + dc)
+            cells.append(cur)
+        fit = motion_fit_leg(self.view, self.origin, self.cell_length, frames, cells, axis)
+        vlog("movimento", f"{leg.from_cell} -> {leg.to_cell}: {fit.summary()}")
+        rows = fit.rows()
+        if not rows:
+            return wx, wy, wth
+        dx, dy, dth = self._apply_correction(pm.Measurement(
+            "em movimento", rows, (0.0, 0.0, 0.0), base=(wx, wy, wth)), wx, wy, wth)
+        if not (dx or dy or dth):
+            return wx, wy, wth
+        if fit.heading is not None:
+            self._cells_since_line_fit = 0           # the heading was just measured
+        wx, wy, wth = wx + dx, wy + dy, wth + dth
+        self.mirror.apply_world_pose(wx, wy, wth)
+        self.last_world_pose = (wx, wy, wth)
+        self._update_kart_view(wx, wy, wth)
+        return wx, wy, wth
+
+    def _learn_shortfall(self, leg, wx, wy):
+        """How far short of its COMMANDED target (along the leg) an arrived
+        leg stopped -- the target already carries the extension, so this is
+        the controller's own shortfall whether or not it is being compensated."""
+        mem = getattr(self, "error_memory", None)
+        if mem is None or leg.target_world is None:
+            return
+        tx, ty = leg.target_world
+        th = leg.target_theta
+        along = (tx - wx) * math.cos(th) + (ty - wy) * math.sin(th)
+        mode = "re" if leg.reverse else ("reto" if leg.straight else
+                                         ("relativo" if leg.relative else "goto"))
+        mem.observe_shortfall(mode, along)
+
+    def _apply_memory_feed_forward(self, wx, wy, wth):
+        """ERROR_MEMORY_APPLY: add to the belief the heading/scale error the
+        memory expects from the motion since the last arrival. Returns the
+        belief after it."""
+        mem = getattr(self, "error_memory", None)
+        if mem is None or not mem.apply or self.mirror is None:
+            return wx, wy, wth
+        px, py = mem.pending_xy
+        if (math.hypot(px, py) < ERROR_MEMORY_MIN_APPLY_M
+                and abs(math.degrees(mem.pending_th)) < ERROR_MEMORY_MIN_APPLY_DEG):
+            return wx, wy, wth
+        dx, dy, dth = mem.take_pending()
+        dx, dy, dth = self._apply_correction(pm.Measurement(
+            "memoria", [], (dx, dy, dth), note="extrapolado"), wx, wy, wth)
+        vlog("memoria", f"crenca extrapolada ({dx * 100:+.1f}, {dy * 100:+.1f}) cm "
+                        f"{math.degrees(dth):+.2f} deg")
+        wx, wy, wth = wx + dx, wy + dy, wth + dth
+        self.mirror.apply_world_pose(wx, wy, wth)
+        self.last_world_pose = (wx, wy, wth)
+        self._update_kart_view(wx, wy, wth)
+        return wx, wy, wth
+
+    def _arm_sonar(self, fix):
+        """SONAR_CONE_MODEL: the session checks big residuals against the
+        cone, and (POSE_FUSION) gates them by the belief's sigma along each
+        beam instead of the fixed limits only (runner/sonar_cone.py)."""
+        fix.cone = SONAR_CONE_MODEL
+        est = getattr(self, "pose_estimator", None)
+        if SONAR_CONE_MODEL and POSE_FUSION_ENABLED and est is not None:
+            fix.belief_sigma = lambda beam: est.sigma_along(pm.fwd(beam))
+        return fix
+
+    def _fusion_due(self, kind) -> bool:
+        """POSE_FUSION_ADAPTIVE_CADENCE: the line fit is due early when the
+        heading sigma passed FUSION_LINE_FIT_SIGMA_DEG, the camera when the
+        position sigma passed FUSION_CAMERA_SIGMA_M."""
+        est = getattr(self, "pose_estimator", None)
+        if not (POSE_FUSION_ENABLED and POSE_FUSION_ADAPTIVE_CADENCE) or est is None:
+            return False
+        if kind == "reta":
+            due = est.sigma_th_deg > FUSION_LINE_FIT_SIGMA_DEG
+        else:
+            due = est.sigma_xy_m > FUSION_CAMERA_SIGMA_M
+        if due:
+            vlog("fusao", f"{kind} devida pela incerteza ({est.describe()})")
+        return due
+
+    def _line_fit_rows(self, fix, res, th0):
+        """The line fit's result as estimator rows: heading (sigma from the
+        lines' rms over the run), lateral at the last stop, longitudinal."""
+        rows = []
+        good = [sd for sd in res.sides if sd.usable]
+        if res.heading is not None and good:
+            p0, p1 = fix.stops[0].pose, fix.stops[-1].pose
+            span = max(math.hypot(p1[0] - p0[0], p1[1] - p0[1]), 0.05)
+            n = max(len(fix.stops), 2)
+            rms = max(max(sd.rms or 0.0 for sd in good), 0.003)
+            sig = rms * math.sqrt(12.0 / n) / span / math.sqrt(len(good))
+            sig = max(sig, math.radians(FUSION_SIGMA_LINE_TH_MIN_DEG))
+            rows.append(pm.Row(pm.HEADING, res.heading, sig, "th"))
+        if LINE_FIT_APPLY_LATERAL and res.lateral is not None:
+            rows.append(pm.Row(pm.left(th0), res.lateral, FUSION_SIGMA_LINE_LAT_M, "lat"))
+        if LINE_FIT_APPLY_LONGITUDINAL and res.longitudinal is not None:
+            rows.append(pm.Row(pm.fwd(th0), res.longitudinal, FUSION_SIGMA_LINE_LONG_M,
+                               "long"))
+        return rows
+
+    def _apply_camera_rows(self, source, rel, th, a, b, psi, base):
+        """A camera step (a along the capture heading, b to its left, psi) as
+        estimator rows, applied at the capture sample. Returns the (a, b, psi)
+        actually applied, in the same frame, for the callers' bookkeeping."""
+        # Only the components the camera actually moved: a zero here is "not
+        # applied" (unobservable, capped, gated), not "measured zero".
+        rows = []
+        if a:
+            rows.append(pm.Row(pm.fwd(th), a, FUSION_SIGMA_CAMERA_M, "long"))
+        if b:
+            rows.append(pm.Row(pm.left(th), b, FUSION_SIGMA_CAMERA_M, "lat"))
+        if psi:
+            rows.append(pm.Row(pm.HEADING, psi, math.radians(FUSION_SIGMA_CAMERA_DEG), "th"))
+        lx, ly = pm.local_to_world(th, a, b)
+        wx, wy, wth = base
+        dx, dy, dth = self._apply_correction(pm.Measurement(
+            source, rows, (lx, ly, psi), rel=rel, base=base), wx, wy, wth)
+        along, lateral = pm.world_to_local(th, dx, dy)
+        return along, lateral, dth
+
     def _update_kart_view(self, wx, wy, wth):
         rf, cf = cop.world_to_cell(self.origin, self.cell_length, wx, wy)
         px, py = self.view.center_f(rf, cf)
         self.kart_view.set_offset(px, py)
         self.kart_view.set_rotation(world_theta_to_grid_heading(wth))
 
-    def _leg_target(self, to_cell):
+    def _leg_target(self, to_cell, mode=None):
         """The absolute destination for a leg ending on `to_cell`, in the two
         frames `Leg` needs it in: (world_xy, odom_xyth_deg).
 
@@ -1903,6 +2153,14 @@ class LiveMazeRunner:
         # straight run, so it is the run's heading, not a neighbour's.
         heading = run_heading(self.plan_path[self.plan_index], to_cell)
         wth_target = grid_heading_to_world_theta(heading)
+        # ERROR_MEMORY_APPLY: aim past the centre by what this leg mode
+        # systematically stops short (runner/error_memory.py).
+        mem = getattr(self, "error_memory", None)
+        ext = mem.shortfall(mode) if (mem is not None and mode is not None) else 0.0
+        if mode is not None:
+            self._leg_ext = ext
+        if ext:
+            tx, ty = tx + ext * math.cos(wth_target), ty + ext * math.sin(wth_target)
         ox, oy, oth = self.mirror.odom_target(self.odom_ref, tx, ty, wth_target)
         return (tx, ty), (ox, oy, oth)
 
@@ -1977,7 +2235,9 @@ class LiveMazeRunner:
         the big lateral corrector and the camera follow (_continue_arrival).
         Before the first leg (START) only the camera runs: the operator has
         just placed the kart, and there is no drift yet for the sonar to
-        find."""
+        find. ERROR_MEMORY_APPLY: the belief first gets the error the memory
+        expects from the motion since the last arrival."""
+        wx, wy, wth = self._apply_memory_feed_forward(wx, wy, wth)
         self._arrival = {"kind": kind, "cell": self._nearest_cell(wx, wy),
                          "t0": time.monotonic()}
         if kind == START:
@@ -2166,7 +2426,8 @@ class LiveMazeRunner:
             self._camera_next = None
             if self.plan_index == index and self.plan_path[index] == target:
                 face, why = theta, "celula boa escolhida antes"
-        elif purpose != START and self._cells_since_camera < CAMERA_V2_EVERY_N_CELLS:
+        elif (purpose != START and self._cells_since_camera < CAMERA_V2_EVERY_N_CELLS
+              and not self._fusion_due("camera")):
             return False
         locked = self._camera_turn_lock(wth)
         if locked is not None:
@@ -2225,11 +2486,12 @@ class LiveMazeRunner:
         left and `psi` of heading (CameraFixV2 then turns the kart back onto
         the axis, or toward the centre line when `b` moved it off)."""
         x0, y0, th0 = self.mirror.world_pose_of(rel)
+        a, b, psi = self._apply_camera_rows("camera v2", rel, capture_pose[2], a, b, psi,
+                                            (x0, y0, th0))
         c, s = math.cos(capture_pose[2]), math.sin(capture_pose[2])
         corrected = (x0 + c * a - s * b, y0 + s * a + c * b, th0 + psi)
         cx, cy = self._camera_world_shift
         self._camera_world_shift = (cx + c * a - s * b, cy + s * a + c * b)
-        self.mirror.reanchor(rel, corrected)
         if self._arrival is not None:
             pa, pb, ppsi = self._arrival.get("applied", (0.0, 0.0, 0.0))
             self._arrival["applied"] = (pa + a, pb + b, ppsi + psi)
@@ -2273,6 +2535,7 @@ class LiveMazeRunner:
                                        self.link, wx, wy, wth,
                                        turn_speed=self.turn_speed, purpose=AFTER_CAMERA,
                                        service=getattr(self, "sonar_service", None))
+            self._arm_sonar(self.side_sonar)
 
     def _poll_camera_fix(self, drive_tel, odom, wx, wy, wth):
         fix = self.camera_fix
@@ -2355,9 +2618,9 @@ class LiveMazeRunner:
         if res.capture_pose is not None and (a or b or psi):
             psi *= CAMERA_FIX_YAW_GAIN
             x0, y0, th0 = self.mirror.world_pose_of(res.capture_rel)
-            c, s = math.cos(res.capture_pose[2]), math.sin(res.capture_pose[2])
-            corrected = (x0 + c * a - s * b, y0 + s * a + c * b, th0 + psi)
-            self.mirror.reanchor(res.capture_rel, corrected)
+            a, b, psi = self._apply_camera_rows("camera v1", res.capture_rel,
+                                                res.capture_pose[2], a, b, psi,
+                                                (x0, y0, th0))
             if self._arrival is not None:
                 pa, pb, ppsi = self._arrival.get("applied", (0.0, 0.0, 0.0))
                 self._arrival["applied"] = (pa + a, pb + b, ppsi + psi)
@@ -2392,7 +2655,15 @@ class LiveMazeRunner:
                    side_summary=side.summary())
         return row
 
+    def _save_memory(self):
+        try:
+            self.error_memory.save()
+        except OSError as e:
+            print(f"[WARN] memoria de erros nao salva: {e}")
+
     def _finalize_arrival(self):
+        if getattr(self, "error_memory", None) is not None:
+            self._save_memory()
         """Close the boundary: one CSV row with what every corrector did and
         the camera's estimate of how far from the cell centre the kart was
         after the sonar correctors -- the residual the camera exists for."""
@@ -2593,7 +2864,8 @@ class LiveMazeRunner:
                 end = self.plan_index + 1          # one cell: re-check at the next
                 to = self.plan_path[end]
 
-            target_world, odom_target = self._leg_target(to)
+            target_world, odom_target = self._leg_target(
+                to, "re" if reverse else ("reto" if straight else "goto"))
             self._sonar_fresh = False
             self._preleg_for = None
             self._line_fit_for = None
@@ -2640,6 +2912,9 @@ class LiveMazeRunner:
             self.link.halt()
         
         if outcome == "arrived":
+            self._learn_shortfall(self.leg, wx, wy)
+            if IN_MOTION_SONAR_FIT:
+                wx, wy, wth = self._in_motion_fit(self.leg, wx, wy, wth)
             self._advance_plan(self.leg.n_cells)
             self.leg = None
             # The kart has driven past whatever it decided to ignore.
@@ -2665,6 +2940,8 @@ class LiveMazeRunner:
                        f"Replanejando sozinho...")
         print(f"[WARN] {self.status}")
         self.state = "blocked"
+        if getattr(self, "pose_estimator", None) is not None:
+            self.pose_estimator.inflate(FUSION_BLOCKED_INFLATE_M)
         guard_seen = self.leg.guard_seen
         self.leg = None
         # A leg that came up short is the case where the pose is MOST suspect --
@@ -2743,6 +3020,10 @@ class LiveMazeRunner:
         if self.side_sonar is None and self.last_side_sonar_summary:
             fix_line += (f"   |  sonares ({self.side_sonar_done}x): "
                          f"{self.last_side_sonar_summary}")
+        est = getattr(self, "pose_estimator", None)
+        if est is not None:
+            fix_line += (f"   |  incerteza ({'fusao' if POSE_FUSION_ENABLED else 'sombra'}): "
+                         f"{est.describe()}")
         if self._last_slip.get("slipping"):
             fix_line += (f"   |  DERRAPANDO "
                          f"(res {self._last_slip.get('residual_dps', 0):+.0f} deg/s)")
@@ -2795,6 +3076,7 @@ class LiveMazeRunner:
         
         elif self.phase == "live" and self.last_world_pose is not None:
             self.kart_view.render()
+            self._render_uncertainty()
 
         _hud_lines = self.hud_lines()
         # _hud_lines.append((" "*10,10,pr.WHITE))
@@ -2807,6 +3089,34 @@ class LiveMazeRunner:
         self.hud.render(_hud_lines)
         
         pr.end_drawing()
+
+    def _render_uncertainty(self):
+        """The estimator's 2-sigma position ellipse around the belief, and a
+        +-2 sigma heading wedge (runner/pose_estimator.py)."""
+        est = getattr(self, "pose_estimator", None)
+        if est is None or self.last_world_pose is None:
+            return
+        wx, wy, wth = self.last_world_pose
+
+        def px(x, y):
+            rf, cf = cop.world_to_cell(self.origin, self.cell_length, x, y)
+            return pr.Vector2(*self.view.center_f(rf, cf))
+
+        a, b, ang = est.ellipse(2.0)
+        ca, sa = math.cos(ang), math.sin(ang)
+        pts = []
+        for i in range(33):
+            t = 2.0 * math.pi * i / 32
+            ex, ey = a * math.cos(t), b * math.sin(t)
+            pts.append(px(wx + ca * ex - sa * ey, wy + sa * ex + ca * ey))
+        color = styles.HUDColors.policy_arrow
+        for p0, p1 in zip(pts, pts[1:]):
+            pr.draw_line_v(p0, p1, color)
+        reach = 0.6 * self.cell_length
+        dth = math.radians(2.0 * est.sigma_th_deg)
+        c0 = px(wx, wy)
+        for t in (wth - dth, wth + dth):
+            pr.draw_line_v(c0, px(wx + reach * math.cos(t), wy + reach * math.sin(t)), color)
 
     # ---- policy overlay (P) ----------------------------------------------
     def toggle_policy(self) -> bool:
@@ -2868,3 +3178,8 @@ class LiveMazeRunner:
             self.link.stop()
         if self.arrival_log is not None and self.arrival_log.rows:
             print(f"[INFO] chegadas: {self.arrival_log.summary()}")
+        if getattr(self, "error_memory", None) is not None:
+            self._save_memory()
+            print(f"[INFO] {self.error_memory.describe()}")
+        if getattr(self, "pose_estimator", None) is not None and self.pose_estimator.adaptive:
+            print(f"[INFO] {self.pose_estimator.trust_line()}")

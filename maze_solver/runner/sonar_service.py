@@ -38,7 +38,7 @@ from dataclasses import dataclass, field
 from statistics import median
 from typing import Deque, Dict, List, Optional, Tuple
 
-from runner.constants import FAST_STILL_POS_M, FAST_STILL_ROT_DEG
+from runner.constants import FAST_STILL_POS_M, FAST_STILL_ROT_DEG, SONAR_SERVICE_MAX_FRAMES
 
 TAGS = ("left", "right", "front")
 
@@ -58,7 +58,7 @@ def _wrap(a: float) -> float:
 
 class SonarService:
     def __init__(self, link, clock=time.monotonic, period_s: float = 0.01,
-                 maxlen: int = 96):
+                 maxlen: int = SONAR_SERVICE_MAX_FRAMES):
         self.link = link
         self._clock = clock
         self.period_s = period_s
@@ -146,6 +146,12 @@ class SonarService:
         """Seconds the kart has been still, None while it moves."""
         since = self.still_since
         return None if since is None else self._clock() - since
+
+    def frames_since(self, t0: float) -> List[Frame]:
+        """Every frame (moving or still) that arrived at or after `t0`,
+        oldest first -- a leg's worth, for runner/motion_fit.py."""
+        with self._lock:
+            return [f for f in self._frames if f.t >= t0]
 
     def frames_after(self, t0: float) -> List[Frame]:
         """Still frames that arrived at or after `t0`, oldest first -- and only

@@ -104,6 +104,8 @@ from runner.constants import KART_TURN_CLEARANCE, KART_TURN_MAX_CLEAR_MOVES
 from runner.range_fix import is_trusted_reading, predict_range
 from runner.turn_clearance import clearing_move, turn_hits
 from runner.move_start import issue_stamp, still_starting
+from runner import pose_measure as pm
+from runner.constants import FUSION_SIGMA_FRONT_M, FUSION_SIGMA_FRONT_PER_M
 
 HALF_PI = math.pi / 2.0
 # Widest single turn command. Going from one side to the other is 180 deg;
@@ -293,6 +295,8 @@ class ClosestObstacleFix:
 
         self.succeeded = False
         self.anchor_shift: Optional[Tuple[float, float]] = None
+        # Each side's residual as a pose_measure Row (POSE_FUSION).
+        self.rows = []
         self.first_error_m: Optional[float] = None
         self.moved_m: Optional[float] = None
         self.status = self.refused or "girando para a referencia"
@@ -523,6 +527,11 @@ class ClosestObstacleFix:
 
     def _finish(self, residual, wth, note) -> None:
         """Fold this side's residual into the anchor correction, move on."""
+        h = pm.fwd(wth)
+        rng = (sum(self._readings) / len(self._readings)) if self._readings else None
+        self.rows.append(pm.Row(h, pm.dot(h, self._shift) - residual,
+                                pm.front_sigma(rng, FUSION_SIGMA_FRONT_M,
+                                               FUSION_SIGMA_FRONT_PER_M), "lat"))
         if abs(residual) >= RANGE_FIX_MIN_CORRECTION_M:
             # residual > 0: the kart is further from the wall than believed,
             # i.e. behind the belief along the beam -- pull the belief back.

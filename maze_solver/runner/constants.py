@@ -907,3 +907,180 @@ ARRIVAL_LOG_ENABLED = True
 
 # The camera pose fix's constants (v1, v2 and the safety check) live in
 # runner/camera_fix_constants.py.
+
+
+# ---------------------------------------------------------------------------
+# POSE FUSION (plan_todo.md, steps 0-1): every belief correction goes through
+# LiveMazeRunner._apply_correction as a `Measurement` (runner/pose_measure.py)
+# -- rows "h . e = z +- sigma" on the error e = true - believed pose, world
+# frame. runner/pose_estimator.py keeps the covariance P of that error, grown
+# by the odometry between corrections (Q below) and shrunk by each row.
+#
+#   POSE_FUSION_ENABLED = False  -> every module still corrects with its own
+#       hard overwrite (gain 1, own deadbands), exactly as before. The
+#       estimator runs alongside in SHADOW: it logs the innovation, the gate and
+#       what it would have applied (logs/corrections_*.csv), nothing else.
+#   POSE_FUSION_ENABLED = True   -> the anchor moves by the Kalman update
+#       instead: each row weighted by P against its sigma, gated by the
+#       normalised innovation (chi-square, FUSION_GATE_*), the heading error the
+#       odometry has turned into lateral drift corrected with it.
+#
+# The module's own refusals (wrong wall, out of range, too far off-axis) still
+# decide what becomes a row at all; the fixed deadbands (1-2 cm) no longer do:
+# a small residual is a row too -- an observation that the error IS small.
+# ---------------------------------------------------------------------------
+POSE_FUSION_ENABLED = False
+
+# The line fit / camera become due by uncertainty as well as by count: due
+# when the heading sigma (line fit) or the position sigma (camera) passes the
+# threshold, even before their every-N counter. Only with POSE_FUSION_ENABLED.
+POSE_FUSION_ADAPTIVE_CADENCE = False
+FUSION_LINE_FIT_SIGMA_DEG = 2.0
+FUSION_CAMERA_SIGMA_M = 0.03
+
+# Initial uncertainty: the operator places the kart by eye on the start cell.
+FUSION_P0_XY_M = 0.01
+FUSION_P0_TH_DEG = 1.0
+
+# Process noise, as random walks (sigma grows with the square root of the
+# motion). Seeded from the 2026-11-19 runs and the thesis numbers (5.7 mm of
+# centre drift per 90 deg turn, CMA-ES tuning; ~1 cm shortfall per leg).
+#
+# CHECKED against tools/simulated_real_based_model.py (a kart fitted to the
+# 19/11 log, tools/real_based_model.json): the Q, P0 and sigmas DERIVED from
+# that model (each row's real error, the model's own noise -- `defaults`) come
+# within ~30 % of these, and do no better: fusion alone, 14 replays of the 13
+# routes, lateral rms 1.07 cm with these vs 1.11 derived (legacy 1.62), heading
+# 2.46 vs 2.53 deg (legacy 3.77), NIS 1.06 vs 1.35. Kept; the model's one
+# clear finding on a sigma is that the line fit's heading is quantisation-
+# limited (whole cm over 21 cm of stops: ~+-2.7 deg, ~2x its rms-based sigma).
+FUSION_Q_LONG_M_PER_SQRT_M = 0.015     # along the motion
+FUSION_Q_LAT_M_PER_SQRT_M = 0.008      # across it (scrub, steering)
+FUSION_Q_TH_DEG_PER_SQRT_M = 0.5       # heading, from driving
+FUSION_Q_TH_DEG_PER_SQRT_RAD = 1.0     # heading, from turning in place
+FUSION_Q_XY_M_PER_SQRT_RAD = 0.005     # centre drift while turning in place
+FUSION_Q_TH_DEG_PER_SQRT_S = 0.02      # residual gyro drift (Pi zero-rate filter)
+# Slipping wheels / a leg that stopped short: the odometry is not trusted.
+FUSION_SLIP_INFLATE_M = 0.03
+FUSION_BLOCKED_INFLATE_M = 0.02
+
+# Measurement sigmas (one row each).
+FUSION_SIGMA_SIDE_PAIR_M = 0.006       # half-difference of the pair (1 cm steps)
+FUSION_SIGMA_SIDE_SINGLE_M = 0.012     # one side: + the unknown common bias
+FUSION_SIGMA_FRONT_M = 0.008           # front sonar, + FRONT_PER_M of the range
+FUSION_SIGMA_FRONT_PER_M = 0.03
+FUSION_SIGMA_RANGE_FIX_M = 0.010       # the moving-blocked range fix: worse
+FUSION_SIGMA_SWEEP_M = 0.015
+FUSION_SIGMA_LINE_LAT_M = 0.006
+FUSION_SIGMA_LINE_LONG_M = 0.008
+FUSION_SIGMA_LINE_TH_MIN_DEG = 0.3
+# Camera: its own std, times this (Appendix D: right-looking std, wrong fits).
+FUSION_CAMERA_STD_SCALE = 3.0
+FUSION_SIGMA_CAMERA_M = 0.02
+FUSION_SIGMA_CAMERA_DEG = 2.0
+
+# Gate: a row whose normalised innovation y^2/S passes this (chi-square, 1 dof,
+# 99%) is refused -- unless the same axis (any source) was already refused this
+# many times in a row: then the estimator was overconfident, and P is widened
+# along that row until the innovation is plausible before taking it.
+FUSION_GATE_CHI2 = 6.63
+# Calibrated on tools/simulated_real_based_model.py (the 19/11 run): 0 -- a row
+# that passed its module's own gates (wrong wall, range, alignment) is never
+# dropped; past the chi-square it widens P instead. Refusing (1-2) let an
+# unseen heading error of a turn diverge the belief: lateral rms 0.89 cm with
+# 0, 1.44 with 1, 3.86 with 2 (legacy 1.64).
+FUSION_GATE_MAX_REFUSALS = 0
+
+# Per-measurement CSV of rows, innovations, gates and P (logs/corrections_*.csv).
+CORRECTION_LOG_ENABLED = True
+
+
+# ---------------------------------------------------------------------------
+# ERROR MEMORY (plan_todo.md step 2, runner/error_memory.py): the systematic
+# part of the motion error -- heading per radian turned each way and per metre,
+# odometry scale, how far each leg mode stops short -- learned from every
+# applied correction and kept across runs in logs/error_memory.json.
+#
+#   ERROR_MEMORY_ENABLED  learn and save (changes nothing the kart does)
+#   ERROR_MEMORY_APPLY    also USE it: goto targets moved by the learned
+#                         shortfall, the expected heading/scale error of each
+#                         leg added to the belief on arrival, before the
+#                         sensors look. Off until a run or two show stable
+#                         numbers (the HUD and the end-of-run line print them).
+# ---------------------------------------------------------------------------
+ERROR_MEMORY_ENABLED = True
+ERROR_MEMORY_APPLY = False
+# One memory per kart and floor: a different floor starts from scratch.
+ERROR_MEMORY_KEY = "lafvin|default"
+ERROR_MEMORY_FORGET = 0.98            # RLS forgetting: ~50 fixes of memory
+ERROR_MEMORY_MIN_SAMPLES = 6
+ERROR_MEMORY_Z = 2.0                  # |b| > Z * se to be used
+ERROR_MEMORY_MAX_SHORTFALL_M = 0.03
+ERROR_MEMORY_MAX_TURN_DEG_PER_RAD = 3.0
+ERROR_MEMORY_MAX_SCALE = 0.05
+# Feed-forward smaller than these is left for the next arrival.
+ERROR_MEMORY_MIN_APPLY_M = 0.002
+ERROR_MEMORY_MIN_APPLY_DEG = 0.1
+
+
+# ---------------------------------------------------------------------------
+# IN-MOTION SONAR FIT (plan_todo.md step 3, runner/motion_fit.py): after every
+# leg, the side-sonar frames recorded WHILE it drove (SonarService) fitted to
+# the walls of each traversed cell box, like the stop-based line fit but with
+# no stops. Rows only: with POSE_FUSION_ENABLED off it is logged, not applied.
+# ---------------------------------------------------------------------------
+IN_MOTION_SONAR_FIT = False
+IN_MOTION_MAX_OFF_AXIS_DEG = 3.0      # frames further off the grid axis: turning
+IN_MOTION_BOX_MARGIN_M = 0.01         # samples this far inside the cell box
+IN_MOTION_MIN_SAMPLES = 6
+IN_MOTION_MIN_SPAN_M = 0.08
+IN_MOTION_MIN_KEEP_FRACTION = 0.7     # of a side's samples on the neighbour wall
+IN_MOTION_SIGMA_SCALE = 1.5           # moving: latency, vibration
+# Frames SonarService keeps: a whole leg at 15 Hz (~10 s).
+SONAR_SERVICE_MAX_FRAMES = 256
+
+
+# ---------------------------------------------------------------------------
+# SONAR CONE MODEL (plan_todo.md step 4, runner/sonar_cone.py): the side
+# sonar session's check of each reading against the map.
+#   * a residual past the fixed limit that a box corner INSIDE the cone
+#     explains is reported as that corner ("quina ... no cone"), not as
+#     "parede errada?";
+#   * with POSE_FUSION_ENABLED the limits widen to SONAR_GATE_K sigma of the
+#     belief along the beam (+ the sensor), never past SONAR_HARD_MAX_ERROR_M
+#     -- after many cells without a fix, 12 cm is drift, not a wrong wall.
+# Readings stay medians of whole cm: the parked HC-SR04's noise (+-0.3 cm,
+# thesis 4.13.5) is smaller than its 1 cm step, so a mean would not resolve
+# below it (plan_todo_impacts.md, section 3); the rows' sigmas model the step.
+# ---------------------------------------------------------------------------
+SONAR_CONE_MODEL = False
+SONAR_CONE_HALF_ANGLE_DEG = 7.5       # half of the datasheet's 15 deg
+SONAR_CONE_RAYS = 7
+SONAR_CONE_CORNER_M = 0.02            # cone this much shorter than the ray: a corner
+SONAR_GATE_K = 3.0
+SONAR_SENSOR_SIGMA_M = 0.01
+SONAR_HARD_MAX_ERROR_M = 0.25
+
+
+# ---------------------------------------------------------------------------
+# ADAPTIVE SENSOR TRUST (plan_todo.md step 5, runner/pose_estimator.py): per
+# source and axis, a multiplier on the row's variance, learned from
+#   * its normalised innovation: running mean above TRUST_NIS_HIGH -> the
+#     source is noisier than its sigma says (variance x TRUST_STEP), below
+#     TRUST_NIS_LOW -> better (/ TRUST_STEP);
+#   * being UNDONE: a later row of another source, with the kart still where
+#     it was, pulls the same axis back by TRUST_UNDONE_FRACTION of what this
+#     source moved it -- the camera v2 distrust (thesis Table 24) generalised.
+# Kept in logs/error_memory.json with the memory. Only with POSE_FUSION.
+# ---------------------------------------------------------------------------
+ADAPTIVE_SENSOR_TRUST = False
+TRUST_NIS_ALPHA = 0.1
+TRUST_NIS_HIGH = 1.5
+TRUST_NIS_LOW = 0.5
+TRUST_STEP = 1.2
+TRUST_MIN = 0.5
+TRUST_MAX = 10.0
+TRUST_MIN_COUNT = 5
+TRUST_UNDONE_FRACTION = 0.5
+TRUST_UNDONE_STEP = 1.3
+TRUST_UNDONE_MAX_TRAVEL_M = 0.02

@@ -121,6 +121,11 @@ from runner.range_fix import is_trusted_reading, predict_range
 from runner.turn_clearance import clearing_move, turn_hits
 from runner.move_start import issue_stamp, still_starting
 from runner.decision_log import vlog
+from runner import pose_measure as pm
+from runner.pose_measure import Row
+from runner.sonar_cone import corner_explains, wide_limit
+from runner.constants import (FUSION_SIGMA_FRONT_M, FUSION_SIGMA_FRONT_PER_M,
+                              FUSION_SIGMA_SIDE_PAIR_M, FUSION_SIGMA_SIDE_SINGLE_M)
 
 HALF_PI = math.pi / 2.0
 # +1 = left (+90 deg, ccw), -1 = right (-90 deg).
@@ -162,6 +167,9 @@ class SideReading:
     # The wall is not on the cell next to the kart's: with
     # SIDE_SONAR_SINGLE_ADJACENT_ONLY, only half of a consistent pair too.
     far: bool = False
+    # Past the fixed limit but inside the belief's own uncertainty
+    # (SONAR_CONE_MODEL with POSE_FUSION, runner/sonar_cone.py).
+    wide: bool = False
 
     @property
     def usable(self) -> bool:
@@ -180,14 +188,20 @@ class SideReading:
         why = ("" if not only_pair else
                ", parede distante: so em par" if self.far and not self.big else
                ", so em par")
+        if self.wide:
+            why += ", pela incerteza"
         return (f"{name} {self.measured_cm:.1f} cm (previsto {self.expected_cm:.1f}, "
                 f"erro {self.residual_m * 100:+.1f}{why})")
 
 
 def judge_side(view, origin, cell_length, wx, wy, wth, tag: str,
-               values: List[float]) -> SideReading:
+               values: List[float], cone: bool = False,
+               belief_sigma=None) -> SideReading:
     """The median of `values` (raw cm, already healthy/non-None) against the
-    map, from the believed pose (wx, wy, wth)."""
+    map, from the believed pose (wx, wy, wth). `cone`: a big residual that a
+    box corner inside the cone explains is reported as that, not as a wrong
+    wall; `belief_sigma(beam) -> m` widens the limits to the belief's own
+    uncertainty (runner/sonar_cone.py)."""
     sign = SIDES[tag]
     if not values:
         return SideReading(tag, sign, reason="sem leitura")
@@ -217,18 +231,29 @@ def judge_side(view, origin, cell_length, wx, wy, wth, tag: str,
     rf, cf = cop.world_to_cell(origin, cell_length, wx, wy)
     far = tuple(hit) != _step((round(rf), round(cf)), _snap(beam), origin, cell_length)
     reading = SideReading(tag, sign, measured, expected_cm, hit, far=far)
-    if abs(reading.residual_m) > SIDE_SONAR_PAIR_MAX_ERROR_M:
+    res = abs(reading.residual_m)
+    if res <= SIDE_SONAR_MAX_ERROR_M:
+        return reading
+    if cone:
+        corner = corner_explains(view, origin, cell_length, wx, wy, beam, reach,
+                                 SIDE_SONAR_OFFSET_M, expected,
+                                 measured / 100.0 - sonar_bias_m(cell_length))
+        if corner is not None:
+            return SideReading(tag, sign, measured, expected_cm, hit, far=far, reason=corner)
+    if res <= wide_limit(belief_sigma, beam, SIDE_SONAR_MAX_ERROR_M):
+        return SideReading(tag, sign, measured, expected_cm, hit, far=far, wide=True)
+    if res > wide_limit(belief_sigma, beam, SIDE_SONAR_PAIR_MAX_ERROR_M):
         return SideReading(tag, sign, measured, expected_cm, hit, far=far,
                            reason=f"erro {reading.residual_m * 100:+.1f} cm grande "
                                   f"demais (parede errada?)")
-    if abs(reading.residual_m) > SIDE_SONAR_MAX_ERROR_M:
-        return SideReading(tag, sign, measured, expected_cm, hit, big=True, far=far)
-    return reading
+    return SideReading(tag, sign, measured, expected_cm, hit, big=True, far=far)
 
 
 def judge_front(view, origin, cell_length, wx, wy, wth,
-                values: List[float]) -> SideReading:
-    """The median front reading against the map, from the believed pose."""
+                values: List[float], cone: bool = False,
+                belief_sigma=None) -> SideReading:
+    """The median front reading against the map, from the believed pose
+    (`cone`, `belief_sigma`: as judge_side)."""
     if not values:
         return SideReading(FRONT, 0, reason="sem leitura")
     measured = float(median(values))
@@ -250,11 +275,19 @@ def judge_front(view, origin, cell_length, wx, wy, wth,
         return SideReading(FRONT, 0, measured, cell=hit,
                            reason=f"obstaculo descoberto em {blocker}")
     reading = SideReading(FRONT, 0, measured, expected * 100.0, hit)
-    if abs(reading.residual_m) > SONAR_FRONT_MAX_ERROR_M:
-        return SideReading(FRONT, 0, measured, expected * 100.0, hit,
-                           reason=f"erro {reading.residual_m * 100:+.1f} cm grande "
-                                  f"demais (parede errada?)")
-    return reading
+    res = abs(reading.residual_m)
+    if res <= SONAR_FRONT_MAX_ERROR_M:
+        return reading
+    if cone:
+        corner = corner_explains(view, origin, cell_length, wx, wy, wth, reach,
+                                 SENSOR_FORWARD_OFFSET_M, expected, measured / 100.0)
+        if corner is not None:
+            return SideReading(FRONT, 0, measured, expected * 100.0, hit, reason=corner)
+    if res <= wide_limit(belief_sigma, wth, SONAR_FRONT_MAX_ERROR_M):
+        return SideReading(FRONT, 0, measured, expected * 100.0, hit, wide=True)
+    return SideReading(FRONT, 0, measured, expected * 100.0, hit,
+                       reason=f"erro {reading.residual_m * 100:+.1f} cm grande "
+                              f"demais (parede errada?)")
 
 
 def _discovered_before(view, origin, cell_length, wx, wy, axis, hit):
@@ -364,6 +397,13 @@ class SonarFix:
         # (label, correction) of every axis used: the sides' SideCorrection,
         # and a "front" one (offset along the heading, + = ahead) for the front.
         self.used: List[Tuple[str, SideCorrection]] = []
+        # Every usable axis as a pose_measure Row on the error at the session's
+        # start belief -- deadband or not (POSE_FUSION, runner/pose_estimator).
+        self.rows: List[Row] = []
+        # SONAR_CONE_MODEL: the cone check, and (POSE_FUSION) the belief's
+        # sigma along a beam -- set by the runner after construction.
+        self.cone = False
+        self.belief_sigma = None
         self.refused: Optional[str] = None
         self.status = "assentando"
         self._parts: List[str] = []
@@ -488,10 +528,12 @@ class SonarFix:
         sx, sy = self._shift
         bx, by = wx + sx, wy + sy
         readings = [judge_side(self.view, self.origin, self.cell_length,
-                               bx, by, wth, tag, self._values[tag])
+                               bx, by, wth, tag, self._values[tag],
+                               cone=self.cone, belief_sigma=self.belief_sigma)
                     for tag in SIDES]
         front = judge_front(self.view, self.origin, self.cell_length,
-                            bx, by, wth, self._values[FRONT])
+                            bx, by, wth, self._values[FRONT],
+                            cone=self.cone, belief_sigma=self.belief_sigma)
         fix = combine(readings)
         self.last_side_cm = {tag: (float(median(self._values[tag]))
                                    if self._values[tag] else None) for tag in SIDES}
@@ -499,8 +541,20 @@ class SonarFix:
         detail = "; ".join(r.describe() for r in readings + [front])
         out = []
 
+        shift0 = self._shift
         # Lateral, from the sides: an offset along the LEFT beam.
         self.lateral_ok = fix is not None
+        if fix is not None:
+            h = pm.left(wth)
+            self.rows.append(pm.Row(h, pm.dot(h, shift0) + fix.offset_m,
+                                    FUSION_SIGMA_SIDE_PAIR_M if fix.tag == "both"
+                                    else FUSION_SIGMA_SIDE_SINGLE_M, "lat"))
+        if front.usable:
+            h = pm.fwd(wth)
+            self.rows.append(pm.Row(h, pm.dot(h, shift0) - front.residual_m,
+                                    pm.front_sigma(front.measured_cm / 100.0,
+                                                   FUSION_SIGMA_FRONT_M,
+                                                   FUSION_SIGMA_FRONT_PER_M), "long"))
         if fix is None:
             out.append("lateral: nada")
         else:
