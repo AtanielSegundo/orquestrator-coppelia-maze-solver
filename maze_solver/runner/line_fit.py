@@ -140,8 +140,15 @@ def cell_of(origin, cell_length, x, y) -> tuple:
 
 
 def neighbour_along(origin, cell_length, cell, tag, th) -> tuple:
-    """The cell next to `cell` in the direction `tag`'s beam points."""
-    return _step(cell, _snap(beam_of(tag, th)), origin, cell_length)
+    """The cell next to `cell` in the direction `tag`'s beam points.
+
+    Pure integer: _step() goes through float world coords and round(), which
+    on cell boundaries can land on a different cell than raytrace returns
+    (2026-11-30 bug: cell (4,3) left beam hit (4,1) but _step gave (4,2))."""
+    beam = _snap(beam_of(tag, th))
+    dr = -round(math.sin(beam))   # sin(90)=1 -> north (-row), sin(-90)=-1 -> south (+row)
+    dc = round(math.cos(beam))    # cos(0)=1 -> east (+col), cos(180)=-1 -> west (-col)
+    return (cell[0] + dr, cell[1] + dc)
 
 
 def not_adjacent(origin, cell_length, cell, tag, th, hit) -> Optional[str]:
