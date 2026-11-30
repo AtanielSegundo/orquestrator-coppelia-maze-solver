@@ -1482,6 +1482,16 @@ class LiveMazeRunner:
                         f"longitudinal_ok={fix.longitudinal_ok} girou={fix.turned} "
                         f"ancora {'nada' if shift is None else f'({shift[0] * 100:+.1f}, {shift[1] * 100:+.1f}) cm'}"
                         + (f", recusado: {fix.refused}" if fix.refused else ""))
+        # A7: se o sonar aplicou mais de 3 cm, ativar verificacao de seguranca
+        # (2026-11-30: side_shift ate 10.7 cm passou sem verificacao).
+        if shift is not None and self.safety_check is None:
+            shift_norm = math.hypot(*shift)
+            if shift_norm > 0.03:
+                vlog("sonares", f"ancora grande {shift_norm * 100:.1f} cm -> checagem de "
+                                f"seguranca")
+                self._start_safety_check()
+                if self._arrival is not None:
+                    self._arrival["big_shift"] = shift_norm
         if fix.lateral_ok:
             vlog("sonares", "lateral corrigido -> zera o intervalo da referencia com giro "
                             "e cancela NEXT_BEST pendente")

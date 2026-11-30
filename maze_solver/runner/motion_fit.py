@@ -186,8 +186,15 @@ def fit_leg(view, origin, cell_length, frames: Sequence[Tuple[tuple, dict]],
                 last.why["par"] = f"comum {common * 100:+.1f} cm"
         else:
             only = next(iter(by.values()))
-            out.lateral = only.lateral
-            out.lateral_sigma = IN_MOTION_SIGMA_LAT_SINGLE_M
+            # Lateral innovation gate: a single-side lateral > 3 sigma is
+            # as suspect as a single-line heading past IN_MOTION_SINGLE_LINE_MAX_DEG
+            # (2026-11-30: lateral ratios up to 5.4 passed through).
+            sigma_m = IN_MOTION_SIGMA_LAT_SINGLE_M
+            if sigma_m > 0 and abs(only.lateral) > 3.0 * sigma_m:
+                last.why[only.tag] = f"lateral {only.lateral * 100:+.1f} cm ultrapassa 3 sigma"
+            else:
+                out.lateral = only.lateral
+                out.lateral_sigma = sigma_m
     return out
 
 
