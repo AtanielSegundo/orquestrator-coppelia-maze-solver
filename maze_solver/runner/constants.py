@@ -124,7 +124,19 @@ OBSTACLE_SUSPECT_TIMEOUT_S = 4.0
 # The reading is measured from the sensor, so this is added back before the
 # hit point is projected onto the grid; otherwise every obstacle lands about
 # half a kart-length too close and can be blamed on the wrong cell.
-SENSOR_FORWARD_OFFSET_M = 0.10
+#
+# This is the ACOUSTIC offset: where the HC-SR04 measures from, not where its
+# face is. The face sits at SENSOR_FORWARD_OFFSET_NOMINAL_M; the sensor reads
+# SONAR_FRONT_BIAS_M longer than the geometry from there predicts, i.e. it
+# measures from that much further back. Median front residual: 19/11 log +1.2
+# cm (legacy), 2026-11-26 runs 1.8 and 1.3 cm (fused innovations), the
+# simulator fitted to 19/11 +1.2 cm. Subtracting it here keeps every user
+# consistent: the predicted ranges (range fix, Recenter, sonar sessions, line
+# fit) get longer by the bias, and an obstacle projected at offset + reading
+# lands on the same physical point. A bench measurement should replace it.
+SENSOR_FORWARD_OFFSET_NOMINAL_M = 0.10
+SONAR_FRONT_BIAS_M = 0.015
+SENSOR_FORWARD_OFFSET_M = SENSOR_FORWARD_OFFSET_NOMINAL_M - SONAR_FRONT_BIAS_M
 
 # The other half of every front reading: whatever the beam passed THROUGH on
 # its way to the hit point has to be empty, or it would have stopped earlier.
@@ -737,8 +749,11 @@ LINE_FIT_MAX_START_OFF_AXIS_DEG = 8.0
 # Gates: measured points this far (rms, m) off their fitted line = one bad
 # reading; headings past MAX = a wrong wall; two sides further apart than
 # AGREE = something else in view -- no heading then.
-LINE_FIT_MAX_RMS_M       = 0.006
-LINE_FIT_MAX_HEADING_DEG = 8.0
+# 6 -> 8 mm and 8 -> 12 deg (2026-11-26): with the fusion the chi-square gate
+# judges a heading by the belief's own uncertainty; the run's two line fits
+# were refused at rms 6.9 mm and at -8.1 deg, the moments they were needed.
+LINE_FIT_MAX_RMS_M       = 0.008
+LINE_FIT_MAX_HEADING_DEG = 12.0
 LINE_FIT_SIDES_AGREE_DEG = 2.5
 # Heading corrections under this are noise (~0.6-1 deg per side over 0.9 L).
 LINE_FIT_MIN_HEADING_DEG = 0.4
@@ -929,12 +944,12 @@ ARRIVAL_LOG_ENABLED = True
 # decide what becomes a row at all; the fixed deadbands (1-2 cm) no longer do:
 # a small residual is a row too -- an observation that the error IS small.
 # ---------------------------------------------------------------------------
-POSE_FUSION_ENABLED = False
+POSE_FUSION_ENABLED = True
 
 # The line fit / camera become due by uncertainty as well as by count: due
 # when the heading sigma (line fit) or the position sigma (camera) passes the
 # threshold, even before their every-N counter. Only with POSE_FUSION_ENABLED.
-POSE_FUSION_ADAPTIVE_CADENCE = False
+POSE_FUSION_ADAPTIVE_CADENCE = True
 FUSION_LINE_FIT_SIGMA_DEG = 2.0
 FUSION_CAMERA_SIGMA_M = 0.03
 
@@ -956,8 +971,15 @@ FUSION_P0_TH_DEG = 1.0
 # limited (whole cm over 21 cm of stops: ~+-2.7 deg, ~2x its rms-based sigma).
 FUSION_Q_LONG_M_PER_SQRT_M = 0.015     # along the motion
 FUSION_Q_LAT_M_PER_SQRT_M = 0.008      # across it (scrub, steering)
-FUSION_Q_TH_DEG_PER_SQRT_M = 0.5       # heading, from driving
-FUSION_Q_TH_DEG_PER_SQRT_RAD = 1.0     # heading, from turning in place
+# Heading x1.7 (2026-11-26, logs/corrections_20261126_112011.csv and
+# _105605.csv): the in-motion heading rows had NIS mean 2.8 (median 1.5) --
+# the filter thought it knew the heading better than it did, so each heading
+# measurement was under-applied and the error lingered for legs. Scaling the
+# heading prior by 3 (sigma by 1.7) brings those 47 rows to NIS mean 1.04,
+# median 0.50 (target 1, 0.45). 87 quarter turns in 26 m: the random part of
+# a turn is ~2 deg, not ~1.
+FUSION_Q_TH_DEG_PER_SQRT_M = 0.85      # heading, from driving
+FUSION_Q_TH_DEG_PER_SQRT_RAD = 1.7     # heading, from turning in place
 FUSION_Q_XY_M_PER_SQRT_RAD = 0.005     # centre drift while turning in place
 FUSION_Q_TH_DEG_PER_SQRT_S = 0.02      # residual gyro drift (Pi zero-rate filter)
 # Slipping wheels / a leg that stopped short: the odometry is not trusted.
@@ -966,7 +988,11 @@ FUSION_BLOCKED_INFLATE_M = 0.02
 
 # Measurement sigmas (one row each).
 FUSION_SIGMA_SIDE_PAIR_M = 0.006       # half-difference of the pair (1 cm steps)
-FUSION_SIGMA_SIDE_SINGLE_M = 0.012     # one side: + the unknown common bias
+# One side: + the unknown common bias. 0.012 -> 0.016 after the first real run
+# with the fusion on (logs/corrections_20261126_105605.csv): 25 single-side
+# rows had NIS mean 1.91 (median 0.56) -- ~1.4x too confident; the pair (0.006)
+# was right at 0.82.
+FUSION_SIGMA_SIDE_SINGLE_M = 0.016
 FUSION_SIGMA_FRONT_M = 0.008           # front sonar, + FRONT_PER_M of the range
 FUSION_SIGMA_FRONT_PER_M = 0.03
 FUSION_SIGMA_RANGE_FIX_M = 0.010       # the moving-blocked range fix: worse
@@ -990,6 +1016,14 @@ FUSION_GATE_CHI2 = 6.63
 # unseen heading error of a turn diverge the belief: lateral rms 0.89 cm with
 # 0, 1.44 with 1, 3.86 with 2 (legacy 1.64).
 FUSION_GATE_MAX_REFUSALS = 0
+# Confirmation instead of forcing (2026-11-28 run: ONE in-motion heading of
+# -10.3 deg, NIS 7.47, was forced through as -9.55 deg and the next turn hit
+# (6, 0)). A row past the gate widens P along it as before, but does NOT move
+# the belief: it is held, per axis, and the next row of that axis decides --
+# a real error shows again and now fits the wider P (accepted as usual), or
+# agrees with the held one (accepted, forced); a spurious one is not seen
+# again and changes nothing. False: the old FUSION_GATE_MAX_REFUSALS rule.
+FUSION_GATE_CONFIRM = True
 
 # Per-measurement CSV of rows, innovations, gates and P (logs/corrections_*.csv).
 CORRECTION_LOG_ENABLED = True
@@ -1009,7 +1043,7 @@ CORRECTION_LOG_ENABLED = True
 #                         numbers (the HUD and the end-of-run line print them).
 # ---------------------------------------------------------------------------
 ERROR_MEMORY_ENABLED = True
-ERROR_MEMORY_APPLY = False
+ERROR_MEMORY_APPLY = True
 # One memory per kart and floor: a different floor starts from scratch.
 ERROR_MEMORY_KEY = "lafvin|default"
 ERROR_MEMORY_FORGET = 0.98            # RLS forgetting: ~50 fixes of memory
@@ -1018,6 +1052,17 @@ ERROR_MEMORY_Z = 2.0                  # |b| > Z * se to be used
 ERROR_MEMORY_MAX_SHORTFALL_M = 0.03
 ERROR_MEMORY_MAX_TURN_DEG_PER_RAD = 3.0
 ERROR_MEMORY_MAX_SCALE = 0.05
+# The scale is only USED when it can be told apart from the front sonar's
+# constant bias: with every fix one leg (~0.3 m) after the last, "scale x
+# distance" and "constant" are the same column (2026-11-26: a -3.9 % scale
+# applied ~1 cm per leg). Correlation of the two estimates past this: unused.
+ERROR_MEMORY_MAX_SCALE_BIAS_CORR = 0.9
+# The scale's own switch, off: the 2026-11-26 run learned -3.9 +- 1.1 %
+# (significant, separable: correlation -0.49) where the 19/11 model says
+# -0.8 %, with the front sonar's bias uncompensated. Until a run with
+# SONAR_FRONT_BIAS_M shows whether it stays, only the shortfall and the
+# heading terms are applied.
+ERROR_MEMORY_APPLY_SCALE = False
 # Feed-forward smaller than these is left for the next arrival.
 ERROR_MEMORY_MIN_APPLY_M = 0.002
 ERROR_MEMORY_MIN_APPLY_DEG = 0.1
@@ -1029,13 +1074,23 @@ ERROR_MEMORY_MIN_APPLY_DEG = 0.1
 # the walls of each traversed cell box, like the stop-based line fit but with
 # no stops. Rows only: with POSE_FUSION_ENABLED off it is logged, not applied.
 # ---------------------------------------------------------------------------
-IN_MOTION_SONAR_FIT = False
+IN_MOTION_SONAR_FIT = True
 IN_MOTION_MAX_OFF_AXIS_DEG = 3.0      # frames further off the grid axis: turning
 IN_MOTION_BOX_MARGIN_M = 0.01         # samples this far inside the cell box
 IN_MOTION_MIN_SAMPLES = 6
 IN_MOTION_MIN_SPAN_M = 0.08
 IN_MOTION_MIN_KEEP_FRACTION = 0.7     # of a side's samples on the neighbour wall
 IN_MOTION_SIGMA_SCALE = 1.5           # moving: latency, vibration
+# A single side's lateral while moving: kept at the old 1.2 cm x 1.5, its NIS
+# on the 2026-11-26 run was 1.18 (the parked single-side sigma above rose).
+IN_MOTION_SIGMA_LAT_SINGLE_M = 0.018
+# A heading from ONE line (one side, one cell box) past this is not credible
+# (a turn gives ~2 deg, 2.5 sigma ~5 deg; the 2026-11-28 -10.3 deg came from
+# the single right side by the (6, 3) opening): it is not fused, the heading
+# sigma grows by IN_MOTION_SUSPECT_INFLATE x the claim, and the stop-based
+# line fit is due at the next leg that allows it. 0: off.
+IN_MOTION_SINGLE_LINE_MAX_DEG = 5.0
+IN_MOTION_SUSPECT_INFLATE = 0.5
 # Frames SonarService keeps: a whole leg at 15 Hz (~10 s).
 SONAR_SERVICE_MAX_FRAMES = 256
 
@@ -1053,7 +1108,7 @@ SONAR_SERVICE_MAX_FRAMES = 256
 # thesis 4.13.5) is smaller than its 1 cm step, so a mean would not resolve
 # below it (plan_todo_impacts.md, section 3); the rows' sigmas model the step.
 # ---------------------------------------------------------------------------
-SONAR_CONE_MODEL = False
+SONAR_CONE_MODEL = True
 SONAR_CONE_HALF_ANGLE_DEG = 7.5       # half of the datasheet's 15 deg
 SONAR_CONE_RAYS = 7
 SONAR_CONE_CORNER_M = 0.02            # cone this much shorter than the ray: a corner

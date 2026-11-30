@@ -141,6 +141,10 @@ class TestPickSide(unittest.TestCase):
         self.assertTrue(all("borda" in r for r in reasons), reasons)
 
 
+# The scenarios are built on whole-cm ranges at the nominal 0.10 m offset; the
+# calibrated SENSOR_FORWARD_OFFSET_M (nominal - SONAR_FRONT_BIAS_M) would put
+# them on half-cm steps and the rounding, not the logic, would decide them.
+@mock.patch("runner.range_fix.SENSOR_FORWARD_OFFSET_M", 0.10)
 class TestCorrection(unittest.TestCase):
     """Reference wall at (2, 0), 32 cm from the centre of (2, 2) facing west."""
 

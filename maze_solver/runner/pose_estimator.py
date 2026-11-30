@@ -28,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
-from runner.constants import (FUSION_GATE_CHI2, FUSION_GATE_MAX_REFUSALS,
+from runner.constants import (FUSION_GATE_CHI2, FUSION_GATE_CONFIRM, FUSION_GATE_MAX_REFUSALS,
                               FUSION_P0_TH_DEG, FUSION_P0_XY_M,
                               FUSION_Q_LAT_M_PER_SQRT_M, FUSION_Q_LONG_M_PER_SQRT_M,
                               FUSION_Q_TH_DEG_PER_SQRT_M, FUSION_Q_TH_DEG_PER_SQRT_RAD,
@@ -54,6 +54,7 @@ class RowResult:
     nis: float                 # y^2 / S
     accepted: bool
     forced: bool = False       # accepted after FUSION_GATE_MAX_REFUSALS refusals
+    held: bool = False         # FUSION_GATE_CONFIRM: past the gate, waiting for the next row
 
 
 @dataclass
@@ -73,7 +74,8 @@ class Update:
         for r in self.rows:
             unit = "deg" if r.row.axis == "th" else "cm"
             k = 1.0 / D2R if r.row.axis == "th" else 100.0
-            tag = "ok" if r.accepted and not r.forced else ("forcado" if r.forced else "recusado")
+            tag = ("ok" if r.accepted and not r.forced else "forcado" if r.forced
+                   else "retida" if r.held else "recusado")
             parts.append(f"{r.row.axis} {r.row.z * k:+.1f}{unit} nis {r.nis:.1f} {tag}")
         dx, dy, dth = self.delta
         return (f"fusao {self.source}: {', '.join(parts) or 'sem linhas'} -> "
@@ -83,7 +85,8 @@ class Update:
 class PoseEstimator:
     def __init__(self, p0_xy: float = FUSION_P0_XY_M, p0_th_deg: float = FUSION_P0_TH_DEG,
                  gate: float = FUSION_GATE_CHI2, max_refusals: int = FUSION_GATE_MAX_REFUSALS,
-                 adaptive: bool = False, trust: Optional[Dict[str, float]] = None):
+                 adaptive: bool = False, trust: Optional[Dict[str, float]] = None,
+                 confirm: bool = FUSION_GATE_CONFIRM):
         # ADAPTIVE_SENSOR_TRUST: "source/axis" -> variance multiplier, shared
         # with the error memory (persisted); and its running NIS.
         self.adaptive = adaptive
@@ -92,6 +95,10 @@ class PoseEstimator:
         self._last_applied: Dict[str, Tuple[str, np.ndarray, float, float]] = {}
         self.gate = gate
         self.max_refusals = max_refusals
+        self.confirm = confirm
+        # FUSION_GATE_CONFIRM: per axis, the row held past the gate --
+        # (h, y, var) -- until the next row of that axis confirms or not.
+        self._held: Dict[str, Tuple[np.ndarray, float, float]] = {}
         self.P = np.diag([p0_xy ** 2, p0_xy ** 2, (p0_th_deg * D2R) ** 2])
         self._last: Optional[Tuple[float, float, float]] = None
         self._last_t: Optional[float] = None
@@ -173,7 +180,22 @@ class PoseEstimator:
             # error no sensor sees diverges the belief).
             key = row.axis
             forced = False
-            if nis > self.gate:
+            if nis > self.gate and self.confirm:
+                held = self._held.get(key)
+                agrees = held is not None and self._agrees(held, h, y, var)
+                # Widen P along h until the innovation is plausible -- the
+                # estimator may be too sure of itself -- either way.
+                hh = float(h @ h)
+                P = P + max(y * y - s, 0.0) / (hh * hh) * np.outer(h, h)
+                if not agrees:
+                    if commit:
+                        self._held[key] = (h.copy(), y, var)
+                    out.rows.append(RowResult(row, y, s, nis, False, held=True))
+                    continue
+                hph = float(h @ P @ h)
+                s = hph + var
+                forced = True
+            elif nis > self.gate:
                 n = self._refusals.get(key, 0) + 1
                 if n <= self.max_refusals:
                     if commit:
@@ -190,6 +212,7 @@ class PoseEstimator:
                 forced = True
             if commit:
                 self._refusals[key] = 0
+                self._held.pop(key, None)
             k = (P @ h) / s
             if commit and self.adaptive:
                 self._note_undone(tkey, row, h, k * y)
@@ -204,6 +227,19 @@ class PoseEstimator:
             self.P = P
             self.updates += 1
         return out
+
+    def _agrees(self, held, h, y, var) -> bool:
+        """The held row and this one say the same thing: the held claim seen
+        along this row's h (a lateral facing the other way flips its sign)
+        has this row's sign and at least half its size. Not "within the gate
+        of it": a real error GROWS between rows (a stalled turn's heading
+        turns into lateral leg after leg), and the strict test kept holding
+        it -- tools/simulated_real_based_model.py faults, tcc with stalls:
+        lateral rms 6.8 cm strict, 4.7 this; identical without stalls."""
+        h0, y0, _var0 = held
+        e0 = h0 * (y0 / float(h0 @ h0))           # the error the held row claimed
+        y0_here = float(h @ e0)
+        return y0_here * y > 0.0 and abs(y) >= 0.5 * abs(y0_here)
 
     # -- adaptive trust ---------------------------------------------------------------
     def _note_nis(self, tkey: str, nis: float) -> None:

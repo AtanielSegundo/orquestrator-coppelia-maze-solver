@@ -38,10 +38,11 @@ import numpy as np
 import Coppelia.helpers as cop
 from runner import pose_measure as pm
 from runner.constants import (FUSION_SIGMA_LINE_LAT_M, FUSION_SIGMA_LINE_TH_MIN_DEG,
-                              FUSION_SIGMA_SIDE_SINGLE_M, IN_MOTION_BOX_MARGIN_M,
+                              IN_MOTION_SIGMA_LAT_SINGLE_M, IN_MOTION_BOX_MARGIN_M,
                               IN_MOTION_MAX_OFF_AXIS_DEG, IN_MOTION_MIN_KEEP_FRACTION,
                               IN_MOTION_MIN_SAMPLES, IN_MOTION_MIN_SPAN_M,
-                              IN_MOTION_SIGMA_SCALE, SIDE_SONAR_MAX_TRUSTED_CM,
+                              IN_MOTION_SIGMA_SCALE, IN_MOTION_SINGLE_LINE_MAX_DEG,
+                              SIDE_SONAR_MAX_TRUSTED_CM,
                               SIDE_SONAR_MIN_CM, SIDE_SONAR_NO_ECHO_CM,
                               SIDE_SONAR_PAIR_MAX_COMMON_M, SIDE_SONAR_PAIR_MAX_ERROR_M)
 from runner.line_fit import (HALF_PI, SideLine, Stop, _side_line, _u, not_adjacent,
@@ -70,6 +71,10 @@ class MotionFit:
     axis: float = 0.0
     cells: List[CellLines] = field(default_factory=list)
     frames: int = 0
+    lines_n: int = 0
+    # IN_MOTION_SINGLE_LINE_MAX_DEG: a single line claimed this heading --
+    # not fused; the stop-based line fit should check it.
+    suspect: Optional[float] = None
 
     def rows(self) -> List[pm.Row]:
         out = []
@@ -90,6 +95,9 @@ class MotionFit:
                              f"{l.samples_n} pts" for l in c.lines) or "nada"
             why = "; ".join(f"{t}: {w}" for t, w in c.why.items())
             parts.append(f"{c.cell}: {used}" + (f" ({why})" if why else ""))
+        if self.suspect is not None:
+            h = (f"nada (uma reta so diz {math.degrees(self.suspect):+.1f} deg: "
+                 f"implausivel, a reta parada confere)")
         return f"em movimento ({self.frames} quadros): rumo {h}, lateral {la} [{' | '.join(parts)}]"
 
 
@@ -163,6 +171,8 @@ def fit_leg(view, origin, cell_length, frames: Sequence[Tuple[tuple, dict]],
         out.heading = float(np.dot(w, heads) / w.sum())
         sig = math.sqrt(1.0 / w.sum()) * IN_MOTION_SIGMA_SCALE
         out.heading_sigma = max(sig, math.radians(FUSION_SIGMA_LINE_TH_MIN_DEG))
+    out.lines_n = len(heads)
+    screen(out)
     # Lateral: where the kart stops -- the last traversed cell.
     last = out.cells[-1] if out.cells else None
     if last is not None and last.lines:
@@ -177,5 +187,19 @@ def fit_leg(view, origin, cell_length, frames: Sequence[Tuple[tuple, dict]],
         else:
             only = next(iter(by.values()))
             out.lateral = only.lateral
-            out.lateral_sigma = FUSION_SIGMA_SIDE_SINGLE_M * IN_MOTION_SIGMA_SCALE
+            out.lateral_sigma = IN_MOTION_SIGMA_LAT_SINGLE_M
     return out
+
+
+def screen(fit: MotionFit, max_deg: Optional[float] = None) -> MotionFit:
+    """IN_MOTION_SINGLE_LINE_MAX_DEG: a heading resting on ONE line (one side
+    of one cell box) that claims more than the limit is dropped and marked
+    `suspect` -- by a corner or an opening that line is the likeliest wrong
+    one, and what a turn can really do (~2 deg) is well inside the limit."""
+    lim = IN_MOTION_SINGLE_LINE_MAX_DEG if max_deg is None else max_deg
+    if (lim and fit.heading is not None and fit.lines_n <= 1
+            and abs(math.degrees(fit.heading)) > lim):
+        fit.suspect = fit.heading
+        fit.heading = None
+        fit.heading_sigma = None
+    return fit

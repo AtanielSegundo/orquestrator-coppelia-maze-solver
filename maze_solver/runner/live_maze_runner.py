@@ -58,6 +58,7 @@ from runner.pose_estimator import PoseEstimator
 from runner.error_memory import ErrorMemory
 from runner.motion_fit import fit_leg as motion_fit_leg
 from runner.constants import ADAPTIVE_SENSOR_TRUST, IN_MOTION_SONAR_FIT, SONAR_CONE_MODEL
+from runner.constants import IN_MOTION_SUSPECT_INFLATE
 from runner.constants import (ERROR_MEMORY_APPLY, ERROR_MEMORY_ENABLED, ERROR_MEMORY_KEY,
                               ERROR_MEMORY_MIN_APPLY_DEG, ERROR_MEMORY_MIN_APPLY_M)
 from runner.constants import (CORRECTION_LOG_ENABLED, FUSION_BLOCKED_INFLATE_M,
@@ -269,6 +270,9 @@ class LiveMazeRunner:
         # flight, cells since the last one, the leg it was judged for, runs.
         self.line_fit: Optional[LineFitHeadingFix] = None
         self._cells_since_line_fit = 0
+        # IN_MOTION_SINGLE_LINE_MAX_DEG: a single in-motion line claimed an
+        # implausible heading -- the line fit is due to check it.
+        self._heading_check_due = False
         self._line_fit_for = None
         self._line_fit_into = None     # PREPLANNED_LINE_FIT_HEADING_FIX: its cell
         self.line_fits_done = 0
@@ -1207,6 +1211,7 @@ class LiveMazeRunner:
             return False
         self._line_fit_for = (frm, to)
         if (self._cells_since_line_fit < MULTI_SENSOR_LINE_FIT_HEADING_CORRECTION_EVERY_N_CELLS
+                and not getattr(self, "_heading_check_due", False)
                 and not self._fusion_due("reta")):
             return False
 
@@ -1295,6 +1300,7 @@ class LiveMazeRunner:
             return
         self.line_fit = None
         self._cells_since_line_fit = 0
+        self._heading_check_due = False
         self.line_fits_done += 1
         self._sonar_fresh = True
         # Read where the kart now is only if the session got to its last stop.
@@ -2002,6 +2008,13 @@ class LiveMazeRunner:
             cells.append(cur)
         fit = motion_fit_leg(self.view, self.origin, self.cell_length, frames, cells, axis)
         vlog("movimento", f"{leg.from_cell} -> {leg.to_cell}: {fit.summary()}")
+        if fit.suspect is not None:
+            self._heading_check_due = True
+            est = getattr(self, "pose_estimator", None)
+            if est is not None:
+                est.inflate(sigma_th_deg=IN_MOTION_SUSPECT_INFLATE * abs(math.degrees(fit.suspect)))
+            print(f"[WARN] em movimento {leg.from_cell} -> {leg.to_cell}: uma reta so diz rumo "
+                  f"{math.degrees(fit.suspect):+.1f} deg -- nao aplicado, reta dos sonares devida")
         rows = fit.rows()
         if not rows:
             return wx, wy, wth
@@ -2009,8 +2022,11 @@ class LiveMazeRunner:
             "em movimento", rows, (0.0, 0.0, 0.0), base=(wx, wy, wth)), wx, wy, wth)
         if not (dx or dy or dth):
             return wx, wy, wth
-        if fit.heading is not None:
-            self._cells_since_line_fit = 0           # the heading was just measured
+        # The line fit's counter is NOT reset here: the in-motion heading is
+        # whole-cm-limited (~1-3 deg) and it measured every ~0.6 m, so the
+        # stop-based fit never came due (2026-11-26: 2 in 26 m). It is
+        # scheduled by its own count and, with POSE_FUSION_ADAPTIVE_CADENCE,
+        # by the heading sigma.
         wx, wy, wth = wx + dx, wy + dy, wth + dth
         self.mirror.apply_world_pose(wx, wy, wth)
         self.last_world_pose = (wx, wy, wth)

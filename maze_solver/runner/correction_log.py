@@ -37,7 +37,7 @@ def _rows(update) -> str:
     out = []
     for r in update.rows:
         k = math.degrees(1.0) if r.row.axis == "th" else 100.0
-        ok = "F" if r.forced else ("1" if r.accepted else "0")
+        ok = "F" if r.forced else ("1" if r.accepted else ("H" if r.held else "0"))
         out.append(f"{r.row.axis}:{r.row.z * k:+.2f}:{r.row.sigma * k:.2f}:{r.nis:.2f}:{ok}")
     return ";".join(out)
 

@@ -9,8 +9,13 @@ calibration can remove. This learns it online:
 
   heading   e_th = b_ccw * rad turned left + b_cw * rad turned right
                    + b_m * metres driven                 (since the last fix)
-  scale     e_xy . h = s * (D . h)    D = displacement since the last fix
-                                      along that axis, h the row's direction
+  scale     e_xy . h = s * (D . h) + c * [longitudinal row]
+                                      D = displacement since the last fix
+                                      along that axis, h the row's direction;
+                                      c a CONSTANT per front-sonar fix -- a
+                                      sensor offset, not a scale (without it
+                                      the 2026-11-26 run's ~2.4 cm front bias
+                                      was learned as a -4.6 % "scale")
   shortfall per leg mode ("goto", "reto", "re"): how far short of its target
             the leg stopped, along the leg (the 2026-11-19 run: 0.83 cm on
             all four directions, robust sigma 0.3 cm)
@@ -39,6 +44,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from runner.constants import (ERROR_MEMORY_FORGET, ERROR_MEMORY_MAX_SCALE,
+                              ERROR_MEMORY_APPLY_SCALE, ERROR_MEMORY_MAX_SCALE_BIAS_CORR,
                               ERROR_MEMORY_MAX_SHORTFALL_M, ERROR_MEMORY_MAX_TURN_DEG_PER_RAD,
                               ERROR_MEMORY_MIN_SAMPLES, ERROR_MEMORY_Z)
 
@@ -98,7 +104,7 @@ class ErrorMemory:
         self.key = key
         self.apply = apply
         self.th = Rls(len(TH_FEATURES))
-        self.scale = Rls(1)
+        self.scale = Rls(2)                # [scale, longitudinal sensor bias]
         self.short: Dict[str, Rls] = {}
         # ADAPTIVE_SENSOR_TRUST multipliers ("source/axis" -> x), shared with
         # the PoseEstimator and kept here so they carry over runs.
@@ -127,7 +133,10 @@ class ErrorMemory:
         if not d:
             return
         self.th = Rls.from_dict(d["th"])
-        self.scale = Rls.from_dict(d["scale"])
+        scale = Rls.from_dict(d["scale"])
+        # Memories saved before the bias term (1 feature): the scale they
+        # learned had the front bias in it -- start the scale over.
+        self.scale = scale if scale.n == 2 else Rls(2)
         self.short = {k: Rls.from_dict(v) for k, v in d.get("short", {}).items()}
         self.trust.update({k: float(v) for k, v in d.get("trust", {}).items()})
         self.loaded = True
@@ -167,7 +176,16 @@ class ErrorMemory:
         b[2] = float(np.clip(b[2], -lim, lim))
         return b
 
+    def scale_separable(self) -> bool:
+        """The scale estimate is not just the front bias in disguise: the two
+        are not too correlated (fixes at varied distances)."""
+        P = self.scale.P
+        d = math.sqrt(max(P[0, 0] * P[1, 1], 1e-30))
+        return abs(P[0, 1]) / d <= ERROR_MEMORY_MAX_SCALE_BIAS_CORR
+
     def scale_bias(self) -> float:
+        if not ERROR_MEMORY_APPLY_SCALE or not self.scale_separable():
+            return 0.0
         return float(np.clip(self.scale.significant()[0], -ERROR_MEMORY_MAX_SCALE,
                              ERROR_MEMORY_MAX_SCALE))
 
@@ -184,7 +202,13 @@ class ErrorMemory:
 
     # -- learning ---------------------------------------------------------------------------
     def observe(self, rows: List) -> None:
-        """Rows of one correction that were actually applied (pose_measure.Row)."""
+        """Rows of one correction that were actually applied (pose_measure.Row).
+
+        Learned from z (the innovation), also under the fusion: what a partial
+        update leaves for the next fix shows up there as a constant, which the
+        scale's constant term takes -- the scale itself comes out right (K 0.3
+        to 1: -2.05 % for a true -2.00 %), while learning from the applied K*z
+        under-reads it (-0.62 % at K 0.3). Checked 2026-11-26."""
         th_rows = [r for r in rows if r.axis == "th"]
         xy_rows = [r for r in rows if r.axis != "th"]
         if th_rows:
@@ -195,8 +219,9 @@ class ErrorMemory:
         for r in xy_rows:
             h = np.array(r.h[:2], dtype=float)
             x = float(self._D @ h)
-            if abs(x) > 0.05:
-                self.scale.update([x], r.z + float(self._xy_ff @ h))
+            front = 1.0 if r.axis == "long" else 0.0
+            if abs(x) > 0.05 or front:
+                self.scale.update([x, front], r.z + float(self._xy_ff @ h))
             # This axis is fixed: forget the motion and feed-forward along it.
             self._D -= float(self._D @ h) * h
             self._xy_ff -= float(self._xy_ff @ h) * h
@@ -218,12 +243,16 @@ class ErrorMemory:
     # -- report ------------------------------------------------------------------------------
     def describe(self) -> str:
         b, se = self.th.b, self.th.se()
+        sb, sse = self.scale.b, self.scale.se()
         parts = [f"rumo/rad esq {math.degrees(b[0]):+.2f}+-{math.degrees(se[0]):.2f} deg, "
                  f"dir {math.degrees(b[1]):+.2f}+-{math.degrees(se[1]):.2f} deg, "
                  f"por m {math.degrees(b[2]):+.2f}+-{math.degrees(se[2]):.2f} deg "
                  f"({self.th.count} fix)",
-                 f"escala {self.scale.b[0] * 100:+.2f}+-{self.scale.se()[0] * 100:.2f} % "
-                 f"({self.scale.count})"]
+                 f"escala {sb[0] * 100:+.2f}+-{sse[0] * 100:.2f} % ({self.scale.count}"
+                 f"{'' if self.scale_separable() else ', nao separavel do vies'}"
+                 f"{'' if ERROR_MEMORY_APPLY_SCALE else ', nao aplicada (ERROR_MEMORY_APPLY_SCALE)'})",
+                 f"vies longitudinal do sonar frontal {sb[1] * 100:+.2f}+-{sse[1] * 100:.2f} cm "
+                 f"(so informado: calibrar SENSOR_FORWARD_OFFSET_M)"]
         for mode, r in sorted(self.short.items()):
             parts.append(f"falta {mode} {r.b[0] * 100:+.2f}+-{r.se()[0] * 100:.2f} cm "
                          f"({r.count})")

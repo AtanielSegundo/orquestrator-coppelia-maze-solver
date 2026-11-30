@@ -19,7 +19,7 @@ sys.path.insert(0, MAZE_SOLVER)
 import numpy as np                                                # noqa: E402
 
 from runner.line_fit import FRONT, raytrace                       # noqa: E402
-from runner.motion_fit import fit_leg                             # noqa: E402
+from runner.motion_fit import MotionFit, fit_leg, screen          # noqa: E402
 from runner.side_sonar import sonar_bias_m                        # noqa: E402
 from test_preplanned_line_fit import (A, B, CELL, FakeView, ROWS, COLS,  # noqa: E402
                                       origin, pose_in, view_with)
@@ -92,6 +92,32 @@ class TestFit(unittest.TestCase):
         # Half a box of whole-cm readings: a poor heading, but an honest sigma.
         self.assertLess(abs(fit.heading - math.radians(-1.0)), 2.0 * fit.heading_sigma)
         self.assertGreater(math.degrees(fit.heading_sigma), 1.0)
+
+
+class TestScreen(unittest.TestCase):
+    """IN_MOTION_SINGLE_LINE_MAX_DEG (the 2026-11-28 -10.3 deg from one side)."""
+
+    def fit(self, deg, lines):
+        return MotionFit(heading=math.radians(deg), heading_sigma=math.radians(2.9),
+                         lines_n=lines)
+
+    def test_one_line_big_claim_is_suspect(self):
+        f = screen(self.fit(-10.3, 1), 5.0)
+        self.assertIsNone(f.heading)
+        self.assertAlmostEqual(math.degrees(f.suspect), -10.3)
+        self.assertEqual([r.axis for r in f.rows()], [])
+        self.assertIn("implausivel", f.summary())
+
+    def test_small_claim_or_two_lines_pass(self):
+        self.assertIsNotNone(screen(self.fit(-3.0, 1), 5.0).heading)
+        self.assertIsNotNone(screen(self.fit(-10.3, 2), 5.0).heading)
+        self.assertIsNotNone(screen(self.fit(-10.3, 1), 0.0).heading)     # off
+
+    def test_fit_leg_screens(self):
+        view = view_with(B)                       # one cell, both sides: 2 lines
+        frames, th = leg_frames(view, err_deg=1.0)
+        fit = fit_leg(view, origin(), CELL, frames, [A, B], th)
+        self.assertEqual(fit.lines_n, sum(len(c.lines) for c in fit.cells))
 
 
 if __name__ == "__main__":

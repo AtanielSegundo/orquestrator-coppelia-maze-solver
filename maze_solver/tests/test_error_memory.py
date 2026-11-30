@@ -86,6 +86,56 @@ class TestLearning(unittest.TestCase):
             mem.observe([pm.Row(pm.fwd(0.0), -0.02 * d + rng.normal(0, 0.002), 0.008, "long")])
         self.assertAlmostEqual(mem.scale.b[0], -0.02, delta=0.005)
 
+    def test_front_sensor_bias_is_not_learned_as_scale(self):
+        """The 2026-11-26 run: the front sonar read ~2.4 cm long at every fix
+        and the 1-feature memory called it a -4.6 % scale. A constant per fix
+        is a sensor offset: the bias term takes it, the scale stays ~0."""
+        mem = ErrorMemory(None)
+        rng = np.random.default_rng(5)
+        for _ in range(30):
+            d = rng.uniform(0.3, 1.2)
+            mem.note_motion(d, 0.0, 0.0)
+            mem.observe([pm.Row(pm.fwd(0.0), -0.024 + rng.normal(0, 0.006), 0.01, "long")])
+        self.assertLess(abs(mem.scale.b[0]), 0.012)
+        self.assertAlmostEqual(mem.scale.b[1], -0.024, delta=0.008)
+        self.assertEqual(ErrorMemory(None, apply=True).scale_bias(), 0.0)
+
+    def test_scale_needs_its_own_switch_and_separable_data(self):
+        import runner.error_memory as em
+        mem = ErrorMemory(None, apply=True)
+        rng = np.random.default_rng(6)
+        for _ in range(40):
+            d = rng.uniform(0.1, 1.5)
+            mem.note_motion(d, 0.0, 0.0)
+            mem.observe([pm.Row(pm.fwd(0.0), -0.03 * d + rng.normal(0, 0.003), 0.01, "long")])
+        self.assertLess(mem.scale.b[0], -0.02)
+        old = em.ERROR_MEMORY_APPLY_SCALE
+        try:
+            em.ERROR_MEMORY_APPLY_SCALE = False
+            self.assertEqual(mem.scale_bias(), 0.0)          # off by default
+            em.ERROR_MEMORY_APPLY_SCALE = True
+            self.assertTrue(mem.scale_separable())
+            self.assertLess(mem.scale_bias(), -0.02)
+            same = ErrorMemory(None, apply=True)             # every fix one leg apart
+            for _ in range(40):
+                same.note_motion(0.3, 0.0, 0.0)
+                same.observe([pm.Row(pm.fwd(0.0), -0.01 + rng.normal(0, 0.003), 0.01, "long")])
+            self.assertFalse(same.scale_separable())
+            self.assertEqual(same.scale_bias(), 0.0)
+        finally:
+            em.ERROR_MEMORY_APPLY_SCALE = old
+
+    def test_old_one_feature_memory_restarts_the_scale(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "mem.json")
+            import json
+            from runner.error_memory import Rls
+            json.dump({"k": {"th": Rls(3).to_dict(), "scale": Rls(1).to_dict(), "short": {}}},
+                      open(path, "w"))
+            mem = ErrorMemory(path, key="k")
+            self.assertTrue(mem.loaded)
+            self.assertEqual(mem.scale.n, 2)
+
     def test_lateral_row_does_not_reset_the_longitudinal_motion(self):
         mem = ErrorMemory(None)
         mem.note_motion(0.6, 0.0, 0.0)

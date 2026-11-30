@@ -54,14 +54,14 @@ class TestUpdate(unittest.TestCase):
         np.testing.assert_allclose(upd.delta[:2], hard, atol=1e-6)
         self.assertAlmostEqual(upd.delta[2], 0.0, places=6)
 
-    def test_default_gate_widens_p_at_once(self):
-        e = est(0.005)
+    def test_old_rule_widens_p_at_once(self):
+        e = PoseEstimator(p0_xy=0.005, max_refusals=0, confirm=False)
         upd = e.update(pm.Measurement("s", [pm.Row((1.0, 0.0, 0.0), 0.10, 0.01, "long")]))
         self.assertTrue(upd.rows[0].forced)
         self.assertGreater(upd.delta[0], 0.05)
 
     def test_gate_refuses_then_forces(self):
-        e = PoseEstimator(p0_xy=0.005, max_refusals=2)     # confident: 5 mm
+        e = PoseEstimator(p0_xy=0.005, max_refusals=2, confirm=False)  # confident: 5 mm
         row = pm.Row((1.0, 0.0, 0.0), 0.10, 0.01, "long")  # 10 cm says otherwise
         for _ in range(2):
             upd = e.update(pm.Measurement("s", [row]))
@@ -82,6 +82,57 @@ class TestUpdate(unittest.TestCase):
         P = e.P.copy()
         e.update(pm.Measurement("t", [pm.Row((1, 0, 0), 0.01, 0.01, "x")]), commit=False)
         np.testing.assert_array_equal(e.P, P)
+
+
+class TestConfirm(unittest.TestCase):
+    """FUSION_GATE_CONFIRM: past the gate a row widens P and is held; the next
+    row of the axis decides (the 2026-11-28 -10.3 deg in-motion heading)."""
+    TH = pm.HEADING
+
+    def heading(self, deg, sigma=2.9):
+        return pm.Measurement("em movimento", [pm.Row(self.TH, deg * D2R, sigma * D2R, "th")])
+
+    def test_spurious_row_is_held_and_changes_nothing(self):
+        e = PoseEstimator(p0_th_deg=2.4, confirm=True)
+        before = e.sigma_th_deg
+        upd = e.update(self.heading(-10.3))
+        self.assertFalse(upd.rows[0].accepted)
+        self.assertTrue(upd.rows[0].held)
+        self.assertEqual(upd.delta, (0.0, 0.0, 0.0))
+        self.assertGreater(e.sigma_th_deg, before)        # it did widen P
+        upd = e.update(self.heading(+0.3))                 # the next one: nothing there
+        self.assertTrue(upd.rows[0].accepted)
+        self.assertLess(abs(upd.delta[2]) / D2R, 1.0)
+
+    def test_real_error_is_taken_on_the_second_row(self):
+        e = PoseEstimator(p0_th_deg=2.4, confirm=True)
+        e.update(self.heading(-10.3))
+        upd = e.update(self.heading(-9.8))
+        self.assertTrue(upd.rows[0].accepted)
+        self.assertLess(upd.delta[2] / D2R, -7.0)
+
+    def test_contradicting_row_past_the_gate_is_held_too(self):
+        e = PoseEstimator(p0_xy=0.003, confirm=True)
+        e.update(pm.Measurement("s", [pm.Row((1.0, 0.0, 0.0), 0.30, 0.005, "long")]))
+        upd = e.update(pm.Measurement("s", [pm.Row((1.0, 0.0, 0.0), -0.90, 0.005, "long")]))
+        self.assertTrue(upd.rows[0].held)
+        self.assertEqual(upd.delta, (0.0, 0.0, 0.0))
+
+    def test_opposite_facing_lateral_confirms(self):
+        """A lateral seen facing east, then facing west: h flipped, the same
+        world error -- the sign of z flips too, and it agrees."""
+        e = PoseEstimator(p0_xy=0.003, confirm=True)
+        e.update(pm.Measurement("s", [pm.Row(pm.left(0.0), 0.06, 0.006, "lat")]))
+        e.P[1, 1] = 0.003 ** 2                              # still confident
+        upd = e.update(pm.Measurement("s", [pm.Row(pm.left(math.pi), -0.06, 0.006, "lat")]))
+        self.assertTrue(upd.rows[0].accepted)
+        self.assertGreater(upd.delta[1], 0.04)
+
+    def test_held_is_per_axis(self):
+        e = PoseEstimator(p0_th_deg=1.0, p0_xy=0.003, confirm=True)
+        e.update(self.heading(-10.0, sigma=1.0))
+        e.update(pm.Measurement("s", [pm.Row(pm.left(0.0), 0.001, 0.006, "lat")]))
+        self.assertIn("th", e._held)
 
 
 class TestPredict(unittest.TestCase):
