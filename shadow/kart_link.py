@@ -178,10 +178,14 @@ class KartLink:
                     pass
 
                 # Push the latest command state.
+                # M4: drain the queue under lock but keep a copy to re-queue
+                # on failure; track how many were sent so duplicates are
+                # impossible.
                 with self._lock:
                     lin, ang = self._drive
                     servo = dict(self._servo)
                     one, self._oneshot = self._oneshot, []
+                sent = 0
                 if self.teleop:
                     ws.send(json.dumps({"type": "drive",
                                         "linear": round(lin, 3),
@@ -193,9 +197,17 @@ class KartLink:
                         servo_sent[ch] = a
                 for m in one:
                     ws.send(json.dumps(m))
+                    sent += 1
 
             except Exception as e:                     # noqa: BLE001
                 print(f"[kart] link error ({e}); reconnecting...")
+                # M4: commands that were drained but not yet sent (one[sent:])
+                # are lost on reconnect — re-queue them so the next connection
+                # sends them. Already-sent ones are NOT re-queued.
+                unsent = one[sent:]
+                if unsent:
+                    with self._lock:
+                        self._oneshot[0:0] = unsent
                 try:
                     if ws:
                         ws.close()

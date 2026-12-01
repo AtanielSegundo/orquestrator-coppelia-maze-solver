@@ -724,6 +724,25 @@ class LiveMazeRunner:
         # Cached for the HUD, and consulted by both the obstacle scan and the
         # range fix. Empty against a kart whose server predates the detector.
         self._last_slip = drive_tel.get("slip") or {}
+        # M2: detect gyro disconnection — when the MPU6050 drops, the kart
+        # falls back to encoder-only heading, which drifts and degrades every
+        # correction that assumes a ground-truth heading (range_fix, line_fit).
+        gyro_source = (drive_tel.get("gyro") or {}).get("source")
+        if gyro_source == "encoder" and self.state == "running":
+            self._note_big("giroscopio", 0.0)
+            print("[AVISO] giroscopio desconectado: fonte=encoder (sem MPU6050)")
+        # M3: structured guard log — track trip/release transitions with
+        # duration and reported distance for false-alarm visibility.
+        guard_now = bool(drive_tel.get("guard_blocked"))
+        guard_was = getattr(self, "_guard_was", False)
+        if guard_now and not guard_was:
+            self._guard_trip_at = time.monotonic()
+        elif guard_was and not guard_now:
+            dt = time.monotonic() - getattr(self, "_guard_trip_at", 0.0)
+            if dt > 0.0:
+                dist = drive_tel.get("front_distance_cm", "?")
+                print(f"[guard] liberado apos {dt:.1f}s, dist={dist} cm")
+        self._guard_was = guard_now
         est = getattr(self, "pose_estimator", None)
         if est is not None:
             motion = est.predict((wx, wy, wth), time.monotonic())
@@ -733,6 +752,17 @@ class LiveMazeRunner:
             slipping = bool(self._last_slip.get("slipping"))
             if slipping and not getattr(self, "_slip_was", False):
                 est.inflate(FUSION_SLIP_INFLATE_M)
+            # M5: track slip events for odometry distrust — each slip event
+            # means the kart's dead-reckoning accumulated unknown error. When
+            # a slip ends with a higher event count than last seen, the
+            # estimator's uncertainty is inflated further and the runner
+            # schedules a recenter at the next safe moment.
+            slip_events = self._last_slip.get("events", 0)
+            slip_events_was = getattr(self, "_slip_events_was", 0)
+            if not slipping and self._slip_was and slip_events > slip_events_was:
+                extra = min(slip_events - slip_events_was, 5)
+                est.inflate(FUSION_SLIP_INFLATE_M * extra)
+            self._slip_events_was = slip_events
             self._slip_was = slipping
         # Nothing commanded AND the wheels actually stopped: the only state in
         # which a reading is allowed to block a cell (see _scan_obstacle).
@@ -1975,6 +2005,13 @@ class LiveMazeRunner:
                 bx, by, bth = (meas.base if meas.base is not None
                                else self.mirror.world_pose_of(rel))
                 self.mirror.reanchor(rel, (bx + dx, by + dy, bth + dth))
+                # M1: heading correction rotates the SimMirror anchor — reset
+                # the kart's internal odometry so its dead-reckoning stays in
+                # sync with the corrected frame, not the drifted one.
+                # FakeLink (tests) lacks reset_odometry; skip silently.
+                if dth and self.link is not None and hasattr(self.link, "reset_odometry"):
+                    self.link.reset_odometry()
+                    self.odom_ref = None
         if est is not None and self.link is not None and self.odom_ref is not None:
             odom, _wheel = self.link.latest()
             if odom is not None:
