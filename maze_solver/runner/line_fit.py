@@ -196,8 +196,27 @@ def side_line_possible(view, origin, cell_length, poses, tag,
     return None
 
 
+def _continuity_block(view, origin, cell_length, ok, th, to) -> Optional[str]:
+    """Why the session cannot run -- or None.
+
+    With only ONE side line, that side's wall must also exist beside the
+    leg's next cell `to` (the cell the last stop's beam measures): a lone
+    one-cell wall ends mid-session and its edge leans the measured line
+    (2026-12-01, (7,1) -> (7,2): the fit 'corrected' a heading that was
+    right off the wall's edge). With BOTH sides the two edges cancel, as
+    in side_sonar.combine."""
+    if len(ok) != 1:
+        return None
+    tag = ok[0]
+    wall = neighbour_along(origin, cell_length, to, tag, th)
+    if not view.in_bounds(wall) or not view.is_wall(wall):
+        return (f"a unica lateral {tag} nao continua na proxima celula {tuple(to)} "
+                f"({tuple(wall)} nao e parede)")
+    return None
+
+
 def readiness(view, origin, cell_length, x, y, th,
-              f=LINE_FIT_MOVE_FRACTION) -> Tuple[List[str], Dict[str, str], Optional[str]]:
+              f=LINE_FIT_MOVE_FRACTION, to=None) -> Tuple[List[str], Dict[str, str], Optional[str]]:
     """(side tags with a possible line, {tag: why not}, why the session cannot
     run at all or None). Map and believed pose only."""
     blocked = straight_path_clear(view, origin, cell_length, x, y, th,
@@ -216,6 +235,10 @@ def readiness(view, origin, cell_length, x, y, th,
     if len(ok) < LINE_FIT_MIN_SIDE_LINES:
         return ok, why, (f"{len(ok)} lateral(is) com parede ao longo das paradas "
                          f"(minimo {LINE_FIT_MIN_SIDE_LINES})")
+    if to is not None:
+        cont = _continuity_block(view, origin, cell_length, ok, th, to)
+        if cont is not None:
+            return ok, why, cont
     return ok, why, None
 
 

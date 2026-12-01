@@ -25,7 +25,7 @@ from runner.constants import (LINE_FIT_MOVE_FRACTION,             # noqa: E402
                               PREPLANNED_LINE_FIT_EDGE_MARGIN_M)
 from runner.line_fit import (FRONT, LineFitHeadingFix, Stop,      # noqa: E402
                              estimate, neighbour_along, preplanned_stops,
-                             raytrace)
+                             raytrace, readiness)
 from runner.live_maze_runner import LiveMazeRunner                # noqa: E402
 from runner.side_sonar import sonar_bias_m                        # noqa: E402
 from test_range_fix import FakeView                               # noqa: E402
@@ -215,19 +215,29 @@ class TestRunner(unittest.TestCase):
     PATH = [A, B, C]
 
     def test_due_at_a_starts_the_session_for_b(self):
-        r = stub_runner(self.PATH, 0, view_with(B))
+        # PREPLANNED_LINE_FIT_HEADING_FIX is off: the session runs at the
+        # kart's own cell A, so the walls must be beside A (and, with a
+        # single side, continue beside B -- the continuity rule).
+        r = stub_runner(self.PATH, 0, view_with(A))
         x, y, th = pose_in(A)
         self.assertTrue(r._start_line_fit(A, B, False, x, y, th))
-        self.assertTrue(r.line_fit.preplanned)
-        self.assertEqual(r.line_fit.cell, B)
-        self.assertEqual(r._line_fit_into, B)
+        self.assertFalse(r.line_fit.preplanned)
+        self.assertIsNotNone(r.line_fit)
 
-    def test_no_box_beside_b_stays_due(self):
-        r = stub_runner(self.PATH, 0, view_with(A))
+    def test_no_wall_beside_a_stays_due(self):
+        r = stub_runner(self.PATH, 0, view_with(B))
         x, y, th = pose_in(A)
         self.assertFalse(r._start_line_fit(A, B, False, x, y, th))
         self.assertIsNone(r.line_fit)
         self.assertEqual(r._cells_since_line_fit, 99)
+
+    def test_single_side_not_continuing_into_b_stays_due(self):
+        # Only A's left wall, nothing beside B: a lone one-cell wall's
+        # edge leans the measured line (2026-12-01, (7,1) -> (7,2)).
+        r = stub_runner(self.PATH, 0, FakeView(ROWS, COLS, [beside(A)[0]]))
+        x, y, th = pose_in(A)
+        self.assertFalse(r._start_line_fit(A, B, False, x, y, th))
+        self.assertIsNone(r.line_fit)
 
     def test_finish_arrives_at_b(self):
         r = stub_runner(self.PATH, 0, view_with(B))
@@ -250,6 +260,42 @@ class TestRunner(unittest.TestCase):
         self.assertEqual(r.plan_index, 0)
         self.assertEqual(r.arrivals[-1][1], A)
         self.assertEqual(r._line_fit_for, (A, B))       # not retried on this leg
+
+
+class TestReadinessContinuity(unittest.TestCase):
+    """2026-12-01, (7,1) -> (7,2) no home_test_3.maze: a sessao rodou com
+    UMA parede de uma celula so; a borda dela entortou a reta medida e a
+    correcao piorou um rumo que estava certo. Com um lado so, a parede
+    desse lado tem de continuar na celula seguinte da perna (onde a
+    ultima parada mede); com os dois lados as bordas se cancelam
+    (side_sonar.combine)."""
+
+    @staticmethod
+    def one_side_view(cell):
+        """Only the LEFT wall beside `cell` (the leg runs east)."""
+        left, _right = beside(cell)
+        return FakeView(ROWS, COLS, [left])
+
+    def test_single_side_wall_must_continue_into_the_next_cell(self):
+        x, y, th = pose_in(A)
+        sides, why, block = readiness(self.one_side_view(A), origin(), CELL,
+                                      x, y, th, to=B)
+        self.assertIsNotNone(block)
+        self.assertIn("nao continua", block)
+
+    def test_single_side_continuing_runs(self):
+        x, y, th = pose_in(A)
+        view = FakeView(ROWS, COLS, [beside(A)[0], beside(B)[0]])
+        sides, why, block = readiness(view, origin(), CELL, x, y, th, to=B)
+        self.assertIsNone(block, why)
+        self.assertEqual(sides, ["left"])
+
+    def test_both_sides_present_runs_without_next_cell_walls(self):
+        x, y, th = pose_in(A)
+        sides, why, block = readiness(view_with(A), origin(), CELL,
+                                      x, y, th, to=B)
+        self.assertIsNone(block, why)
+        self.assertEqual(sorted(sides), ["left", "right"])
 
 
 if __name__ == "__main__":
