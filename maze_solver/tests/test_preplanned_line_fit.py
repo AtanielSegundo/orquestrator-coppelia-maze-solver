@@ -298,5 +298,28 @@ class TestReadinessContinuity(unittest.TestCase):
         self.assertEqual(sorted(sides), ["left", "right"])
 
 
+class TestReadinessPlannedCell(unittest.TestCase):
+    """2026-12-01: all 15 sessions in tcc.maze ran in cells with NO wall
+    beside them. The belief was displaced enough that cell_of(belief)
+    rounded to a cell WITH a wall; the readiness then passed against that
+    wrong cell. `frm` (the planned cell) pins the check to where the plan
+    says the kart is."""
+
+    def test_belief_rounding_to_a_cell_with_walls_does_not_unlock_it(self):
+        # A has no side walls; B has both. The belief sits 0.14 into B
+        # (cell_of rounds to B) -- readiness without frm would pass.
+        x, y, th = pose_in(A, back=-0.14)
+        sides, why, block = readiness(view_with(B), origin(), CELL,
+                                      x, y, th, to=B, frm=A)
+        self.assertIsNotNone(block)
+
+    def test_frm_matching_belief_still_runs(self):
+        x, y, th = pose_in(A)
+        sides, why, block = readiness(view_with(A), origin(), CELL,
+                                      x, y, th, to=B, frm=A)
+        self.assertIsNone(block, why)
+        self.assertEqual(sorted(sides), ["left", "right"])
+
+
 if __name__ == "__main__":
     unittest.main()

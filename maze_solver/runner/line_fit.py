@@ -216,15 +216,21 @@ def _continuity_block(view, origin, cell_length, ok, th, to) -> Optional[str]:
 
 
 def readiness(view, origin, cell_length, x, y, th,
-              f=LINE_FIT_MOVE_FRACTION, to=None) -> Tuple[List[str], Dict[str, str], Optional[str]]:
+              f=LINE_FIT_MOVE_FRACTION, to=None,
+              frm=None) -> Tuple[List[str], Dict[str, str], Optional[str]]:
     """(side tags with a possible line, {tag: why not}, why the session cannot
-    run at all or None). Map and believed pose only."""
+    run at all or None). Map and believed pose only.
+
+    `frm` is the PLANNED cell the kart is at (integer, from the plan); when
+    given it overrides cell_of(belief) -- a noisy belief can round to the
+    WRONG cell and pass the wall checks against a cell the kart is not in
+    (2026-12-01: all 15 sessions ran in cells with no wall in tcc.maze)."""
     blocked = straight_path_clear(view, origin, cell_length, x, y, th,
                                   -f * cell_length, f * cell_length)
     if blocked is not None:
         return [], {}, f"a caixa do kart encostaria em {blocked} indo de -{f:.2f}L a +{f:.2f}L"
     poses = stop_poses(x, y, th, cell_length, f)
-    cell = cell_of(origin, cell_length, x, y)
+    cell = tuple(frm) if frm is not None else cell_of(origin, cell_length, x, y)
     ok, why = [], {}
     for tag in SIDES:
         reason = side_line_possible(view, origin, cell_length, poses, tag, cell)

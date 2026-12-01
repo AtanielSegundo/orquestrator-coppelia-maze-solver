@@ -1228,7 +1228,7 @@ class LiveMazeRunner:
         if PREPLANNED_LINE_FIT_HEADING_FIX:
             return self._start_preplanned_line_fit(frm, to, wx, wy, wth, no)
         sides, why, block = line_fit_readiness(self.view, self.origin, self.cell_length,
-                                               wx, wy, wth, to=to)
+                                               wx, wy, wth, to=to, frm=frm)
         if block is not None:
             detail = "; ".join(f"{t}: {w}" for t, w in why.items())
             return no(block + (f" ({detail})" if detail else ""))
