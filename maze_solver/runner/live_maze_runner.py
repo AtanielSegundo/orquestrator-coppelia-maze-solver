@@ -215,6 +215,7 @@ class LiveMazeRunner:
         self.goal_cell = view.goal
         self.waypoint: Optional[Tuple[int, int]] = None   # pending re-route via
         self.replan_requested = False
+        self._pending_reset_odom = False  # M1: deferred reset_odometry
 
         self.plan_path: List[Tuple[int, int]] = []
         self.plan_index = 0
@@ -420,6 +421,7 @@ class LiveMazeRunner:
         clearance_warmup()
         self.link.reset_odometry()
         self.odom_ref = None
+        self._pending_reset_odom = False
         # Uncertainty of the belief (runner/pose_estimator.py): fresh at every
         # connect, as the anchor is.
         mem = getattr(self, "error_memory", None)
@@ -743,6 +745,14 @@ class LiveMazeRunner:
                 dist = drive_tel.get("front_distance_cm", "?")
                 print(f"[guard] liberado apos {dt:.1f}s, dist={dist} cm")
         self._guard_was = guard_now
+        # M1: deferred reset_odometry — only when the kart is stopped (no
+        # active goal) so the drive controller isn't mid-goto with stale
+        # targets. Zeroing while active would make remaining distance
+        # explode (the kart suddenly thinks it's at (0,0,0)).
+        if getattr(self, "_pending_reset_odom", False) and not drive_tel.get("goal_active"):
+            self.link.reset_odometry()
+            self.odom_ref = None
+            self._pending_reset_odom = False
         est = getattr(self, "pose_estimator", None)
         if est is not None:
             motion = est.predict((wx, wy, wth), time.monotonic())
@@ -2005,13 +2015,13 @@ class LiveMazeRunner:
                 bx, by, bth = (meas.base if meas.base is not None
                                else self.mirror.world_pose_of(rel))
                 self.mirror.reanchor(rel, (bx + dx, by + dy, bth + dth))
-                # M1: heading correction rotates the SimMirror anchor — reset
-                # the kart's internal odometry so its dead-reckoning stays in
-                # sync with the corrected frame, not the drifted one.
-                # FakeLink (tests) lacks reset_odometry; skip silently.
+                # M1: heading correction rotates the SimMirror anchor — mark
+                # a pending reset of the kart's internal odometry. It fires in
+                # step() once the kart is stopped (no active goal), because
+                # zeroing odometry mid-goto breaks the drive controller's
+                # remaining-distance computation.
                 if dth and self.link is not None and hasattr(self.link, "reset_odometry"):
-                    self.link.reset_odometry()
-                    self.odom_ref = None
+                    self._pending_reset_odom = True
         if est is not None and self.link is not None and self.odom_ref is not None:
             odom, _wheel = self.link.latest()
             if odom is not None:
